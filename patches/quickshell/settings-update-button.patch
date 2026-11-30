@@ -1,0 +1,17 @@
+diff --git a/home/.config/quickshell/services/VersionService.qml b/home/.config/quickshell/services/VersionService.qml
+index db59f35..c51136d 100644
+--- a/home/.config/quickshell/services/VersionService.qml
++++ b/home/.config/quickshell/services/VersionService.qml
+@@ -140,10 +140,11 @@ Singleton {
+     function update(): void {
+         if (root.repo === "")
+             return
++        // Local: the overlay updater, which re-applies our patches after the author's update.
+         Quickshell.execDetached(["kitty", "--class", "impasto-update",
+                                  "--title", "impasto update",
+                                  "sh", "-c", PackagesService.holdScript, "sh",
+-                                 `${root.repo}/setup`, "update"])
++                                 Quickshell.env("HOME") + "/impasto-local/update.sh"])
+     }
+ 
+     // ── YOUR CHANGES ────────────────────────────────────────────────────────

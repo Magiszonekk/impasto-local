@@ -2,13 +2,17 @@
 # Monthly system update from a pinned Arch Linux Archive snapshot.
 # Usage: sys-update            -> moves the date to the 1st of the current month
 #        sys-update YYYY/MM/DD -> moves it to the given date (e.g. an urgent fix)
+# After the packages it calls ~/impasto-local/update.sh --after-system-update:
+# that pulls the author and the local overlay only when they actually moved,
+# rebuilds the plugins after a Hyprland change and re-applies my patches.
 set -euo pipefail
 
-MIRRORLIST=/etc/pacman.d/mirrorlist
+MIRRORLIST="${MIRRORLIST:-/etc/pacman.d/mirrorlist}"
 ARCHIVE=https://archive.archlinux.org/repos
 # The impasto directory (a clean clone of the author's repo; my changes are in ~/impasto-local).
 IMPASTO_DIR="${IMPASTO_DIR:-$HOME/impasto}"
-# The command that rebuilds impasto's Hyprland plugins.
+IMPASTO_LOCAL_DIR="${IMPASTO_LOCAL_DIR:-$HOME/impasto-local}"
+# Fallback only when the overlay checkout is missing.
 IMPASTO_REBUILD_CMD="${IMPASTO_REBUILD_CMD:-./setup plugins}"
 
 c_b=$'\e[1m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_r=$'\e[31m'; c_0=$'\e[0m'
@@ -33,14 +37,14 @@ fi
 code=$(curl -s -o /dev/null -w '%{http_code}' "$ARCHIVE/$new/core/os/x86_64/core.db" || true)
 [[ "$code" == 200 ]] || die "Snapshot $new does not exist in the archive (HTTP $code)."
 
-hypr_new=$(curl -s "$ARCHIVE/$new/extra/os/x86_64/extra.db" | bsdtar -tf - 2>/dev/null | grep -oE '^hyprland-[0-9][^/]*' | head -1 | sed 's/^hyprland-//')
+hypr_new=$(curl -s "$ARCHIVE/$new/extra/os/x86_64/extra.db" | bsdtar -tf - 2>/dev/null | grep -oE '^hyprland-[0-9][^/]*' | head -1 | sed 's/^hyprland-//') || true
 echo "${c_b}Hyprland in the new snapshot:${c_0} ${hypr_new:-?}  (installed: $(pacman -Q hyprland 2>/dev/null | cut -d' ' -f2 || echo none))"
 
 read -rp "Continue with the update? [y/N] " ans
 [[ "$ans" =~ ^[yY]$ ]] || { echo "Cancelled."; exit 0; }
 
 ver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
-linux_before=$(ver linux); hypr_before=$(ver hyprland)
+linux_before=$(ver linux); hypr_before=$(ver hyprland); hypr_changed=0
 last_snap_before=$(snapper -c root --csvout list --columns number 2>/dev/null | tail -1 || echo 0)
 
 echo "${c_b}==> Moving the date in mirrorlist${c_0}"
@@ -60,12 +64,21 @@ fi
 linux_after=$(ver linux); hypr_after=$(ver hyprland)
 
 if [[ -n "$hypr_after" && "$hypr_before" != "$hypr_after" ]]; then
+  hypr_changed=1
   echo "${c_y}==> Hyprland: $hypr_before -> $hypr_after. The impasto plugins must be rebuilt.${c_0}"
-  if [[ -n "$IMPASTO_REBUILD_CMD" && -d "$IMPASTO_DIR" ]]; then
-    (cd "$IMPASTO_DIR" && eval "$IMPASTO_REBUILD_CMD")
-  else
-    echo "   (IMPASTO_REBUILD_CMD is not set; do it by hand from a running Hyprland session)"
+fi
+
+echo "${c_b}==> impasto (the local overlay)${c_0}"
+if [[ -x "$IMPASTO_LOCAL_DIR/update.sh" ]]; then
+  if ! HYPR_CHANGED="$hypr_changed" "$IMPASTO_LOCAL_DIR/update.sh" --after-system-update; then
+    echo "${c_y}impasto-local/update.sh failed: check by hand.${c_0}"
   fi
+elif [[ -n "$IMPASTO_REBUILD_CMD" && -d "$IMPASTO_DIR" ]]; then
+  echo "${c_y}$IMPASTO_LOCAL_DIR is missing; rebuilding only the plugins${c_0}"
+  (cd "$IMPASTO_DIR" && eval "$IMPASTO_REBUILD_CMD") \
+    || echo "${c_y}plugin rebuild failed: check by hand.${c_0}"
+else
+  echo "${c_y}no impasto update path available: check the plugins by hand.${c_0}"
 fi
 
 first_snap=$(snapper -c root --csvout list --columns number,type,description 2>/dev/null \

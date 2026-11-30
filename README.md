@@ -146,19 +146,26 @@ hyprctl configerrors                                   # empty
 ~/impasto-local/update.sh
 ```
 
-Do not use `./setup update` or the Update button in Settings → System. The button runs `~/impasto/setup update`
-without the overlay: the three quickshell files from the patches then stay as they were, and the author's new version
-lands beside them as `.new`. The Updates tab does correctly show that the author has news, because it compares
-`~/impasto` with `origin`.
+Do not run `./setup update` in `~/impasto` by hand. The patch `patches/quickshell/settings-update-button.patch`
+points the Settings → System → Updates button at this script, so clicking it goes through the overlay too
+(the tab still only *shows* the author's commits, because it compares `~/impasto` with `origin`).
+
+`update.sh` has two modes:
+- default — a full update: reset the patched files, `./setup update`, apply the overlay, restart Quickshell;
+- `--after-system-update` — called by `sys-update` after pacman/yay: fetch both repos, run the author's
+  `setup update` only when he has new commits, rebuild the plugins when Hyprland changed (`HYPR_CHANGED=1`),
+  pull this overlay when it has new commits, then apply the overlay and restart Quickshell only when
+  something actually changed.
 
 `update.sh` refuses to work if `~/impasto` has local changes or `origin` does not point at the author.
-It ends by restarting Quickshell (`restart-shell.sh`) and checking `qs log` that the new config really loaded:
-a reload that lands in the middle of an update can fail and silently leave the old code running (the bar and
+The default mode ends by restarting Quickshell (`restart-shell.sh`) and checking `qs log` that the new config really
+loaded: a reload that lands in the middle of an update can fail and silently leave the old code running (the bar and
 dock then behave as before the update). If it prints `the config did NOT load`, read `qs log`.
 If `apply.sh` says `DOES NOT APPLY <file>.patch`, the author changed that part of the file: fix the patch
 (apply it with `git apply --3way` in a fresh `git worktree` of `origin/main`, then make the new one with `git diff HEAD`).
 
-System package updates go separately through `sys-update` (a pinned mirrorlist, a monthly cycle).
+System package updates go separately through `sys-update` (a pinned mirrorlist, a monthly cycle). After pacman/yay
+it calls `~/impasto-local/update.sh --after-system-update`, so the overlay is never skipped.
 
 ## New changes
 
