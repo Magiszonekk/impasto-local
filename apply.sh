@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Applies the local changes on top of a clean impasto clone (~/impasto, remote = the author).
 # Idempotent. Usage: ./apply.sh [--no-packages | --scripts-only]
-#   bin/, systemd/      -> ~/.local/bin, ~/sw.sh, ~/.config/systemd/user (+ enables the timers)
+#   bin/           -> ~/.local/bin (including the browser MCP server)
+#   systemd/       -> ~/.config/systemd/user (+ enables the timers and browser MCP)
+#   browser-mcp-requirements.txt -> dependencies for ~/browser-agent
 #   hypr-custom/*.lua   -> ~/.config/hypr/custom/   (the author never touches this directory)
 #   home/zshrc.local    -> ~/.zshrc.local
 #   packages/*.txt      -> installed on top of the author's list
@@ -33,11 +35,29 @@ done
 install -m 644 "$HERE"/systemd/*.service "$HERE"/systemd/*.timer "$UNITS/"
 if [[ -z ${SYSTEMD_DIR:-} ]]; then
     systemctl --user daemon-reload 2>/dev/null || true
-    systemctl --user enable sys-update-reminder.timer tools-autoupdate.timer 2>/dev/null \
-        || warn "timers: enable after logging in to a session: systemctl --user enable --now sys-update-reminder.timer tools-autoupdate.timer"
+    systemctl --user enable sys-update-reminder.timer tools-autoupdate.timer browser-mcp.service 2>/dev/null \
+        || warn "timers/browser MCP: enable after logging in to a session: systemctl --user enable --now sys-update-reminder.timer tools-autoupdate.timer browser-mcp.service"
 fi
 
 [[ $MODE == --scripts-only ]] && exit 0
+
+step "Browser MCP: Python dependencies"
+if [[ -x "$HOME/browser-agent/bin/python" ]]; then
+    "$HOME/browser-agent/bin/python" -m pip install --requirement "$HERE/browser-mcp-requirements.txt"
+    echo "ok  browser MCP dependencies"
+    "$HOME/browser-agent/bin/python" -m camoufox fetch >/dev/null 2>&1 \
+        && echo "ok  camoufox browser binary" \
+        || warn "camoufox fetch failed; run: ~/browser-agent/bin/python -m camoufox fetch"
+else
+    warn "~/browser-agent/bin/python is missing; create the venv first (python -m venv ~/browser-agent), then run apply.sh again"
+fi
+
+step "Browser MCP: user service"
+if [[ -z ${SYSTEMD_DIR:-} ]]; then
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable --now browser-mcp.service 2>/dev/null \
+        || warn "browser MCP: start after logging in: systemctl --user enable --now browser-mcp.service"
+fi
 
 step "Desktop entries"
 mkdir -p "$HOME/.local/share/applications"

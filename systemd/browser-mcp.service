@@ -1,0 +1,20 @@
+[Unit]
+Description=Persistent Camoufox MCP browser
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/browser-agent/bin/python %h/.local/bin/browser-mcp-server
+Restart=on-failure
+RestartSec=3
+Environment=BROWSER_MCP_HOST=127.0.0.1
+Environment=BROWSER_MCP_PORT=8765
+Environment=BROWSER_MCP_SESSION_IDLE_SECONDS=1800
+Environment=BROWSER_MCP_MAX_SESSIONS=16
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target
