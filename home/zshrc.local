@@ -5,3 +5,7 @@ if [[ -o interactive && -n $KITTY_WINDOW_ID && -z $TMUX && -z $HERDR_ENV && -z $
       && ! -e ~/.config/no-greeting ]]; then
     fa
 fi
+
+# Przegląd ryzyka update'u przez agenta: `sur` = rolling, `sur 14` = archiwum sprzed 14 dni.
+# Nic nie zmienia w systemie; potem ewentualnie `sys-update <data>`.
+alias sur='sys-update-review'

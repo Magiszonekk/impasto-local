@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Zbiera dane o planowanym update'cie i oddaje je agentowi do oceny ryzyka.
+
+  sys-update-review          -> cel: rolling (aktualne repozytoria Archa)
+  sys-update-review 14       -> cel: archiwum sprzed 14 dni
+  sys-update-review 14 --no-agent   tylko raport, bez agenta
+  sys-update-review 14 --print      agent odpowiada jednorazowo i wychodzi
+
+Niczego nie zmienia w systemie: bazy pacmana pobiera do katalogu tymczasowego
+(--dbpath), nie dotyka /etc/pacman.d/mirrorlist ani /var/lib/pacman.
+Raport ląduje w ~/.local/state/sys-update/review-*.md.
+"""
+import argparse
+import datetime as dt
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+ARCHIVE = "https://archive.archlinux.org/repos"
+MIRRORLIST = Path(os.environ.get("MIRRORLIST", "/etc/pacman.d/mirrorlist"))
+ROLLING = Path(os.environ.get("MIRRORLIST_ROLLING", "/etc/pacman.d/mirrorlist.rolling"))
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "sys-update"
+LOCAL = Path(os.environ.get("IMPASTO_LOCAL_DIR", Path.home() / "impasto-local"))
+
+WATCH = re.compile(
+    r"^(linux|linux-lts|linux-firmware.*|systemd.*|glibc|gcc-libs|mesa|vulkan-radeon|libdrm|"
+    r"qt6-.*|mkinitcpio.*|limine|btrfs-progs|snapper|snap-pac|hypr.*|aquamarine|quickshell|"
+    r"xdg-desktop-portal.*|pipewire.*|wireplumber|sddm|plymouth|pacman|nvidia.*|openssl|"
+    r"python|zsh|kitty|networkmanager|bluez.*|lua.*)$"
+)
+BOOT_CHAIN = {"linux", "linux-lts", "limine", "mkinitcpio", "btrfs-progs", "systemd", "plymouth"}
+BOOT_CHAIN_AUR = {"limine-mkinitcpio-hook", "limine-snapper-sync", "limine-entry-tool"}
+
+
+def run(cmd, timeout=60, **kw):
+    """Zwraca (rc, stdout+stderr). Nigdy nie rzuca wyjątku."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw)
+        out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", p.stdout + p.stderr)
+        return p.returncode, out.strip()
+    except Exception as e:  # noqa: BLE001
+        return 127, f"{type(e).__name__}: {e}"
+
+
+def http(url, timeout=30, headers=None):
+    req = urllib.request.Request(url, headers={"User-Agent": "sys-update-review", **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+def vercmp(a, b):
+    rc, out = run(["vercmp", a, b])
+    try:
+        return int(out)
+    except ValueError:
+        return 0
+
+
+def archive_ok(date):
+    try:
+        urllib.request.urlopen(
+            urllib.request.Request(f"{ARCHIVE}/{date}/core/os/x86_64/core.db", method="HEAD",
+                                   headers={"User-Agent": "sys-update-review"}), timeout=20)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def current_pin():
+    m = re.search(r"archive\.archlinux\.org/repos/(\d{4}/\d{2}/\d{2})", MIRRORLIST.read_text())
+    return m.group(1) if m else None
+
+
+def sync_repos():
+    names = []
+    for line in Path("/etc/pacman.conf").read_text().splitlines():
+        m = re.match(r"\[(\w[\w-]*)\]", line.strip())
+        if m and m.group(1) != "options":
+            names.append(m.group(1))
+    return names
+
+
+def section(out, title, body):
+    out.append(f"\n## {title}\n")
+    out.append(body.rstrip() if body.strip() else "(pusto)")
+    out.append("")
+
+
+def strip_html(s):
+    s = re.sub(r"<(script|style).*?</\1>", "", s, flags=re.S)
+    s = re.sub(r"<br\s*/?>|</p>|</li>|</pre>", "\n", s)
+    s = re.sub(r"<[^>]+>", "", s)
+    return re.sub(r"\n{3,}", "\n\n", html.unescape(s)).strip()
+
+
+def get_news(since: dt.date):
+    root = ET.fromstring(http("https://archlinux.org/feeds/news/"))
+    items = []
+    for it in root.iter("item"):
+        d = parsedate_to_datetime(it.findtext("pubDate")).date()
+        if d >= since:
+            items.append((d, it.findtext("title"), it.findtext("link"),
+                          strip_html(it.findtext("description") or "")))
+    return sorted(items)
+
+
+def hypr_releases(old, new):
+    """Notatki wydań Hyprlanda w (old, new]."""
+    if shutil.which("gh"):
+        rc, out = run(["gh", "api", "repos/hyprwm/Hyprland/releases?per_page=40"], timeout=40)
+    else:
+        rc, out = 0, http("https://api.github.com/repos/hyprwm/Hyprland/releases?per_page=40").decode()
+    if rc != 0:
+        return f"(nie udało się pobrać wydań: {out[:200]})"
+    res = []
+    for r in json.loads(out):
+        v = r["tag_name"].lstrip("v")
+        if vercmp(v, old) > 0 and vercmp(v, new) <= 0:
+            body = (r.get("body") or "").strip()
+            res.append((v, body[:3500] + ("\n[...obcięte]" if len(body) > 3500 else "")))
+    res.sort(key=lambda x: [int(p) if p.isdigit() else 0 for p in re.split(r"[.]", x[0])])
+    return "\n\n".join(f"### Hyprland {v}\n{b}" for v, b in res) or "(brak wydań w tym przedziale)"
+
+
+def build_report(days, work):
+    rep = []
+    today = dt.date.today()
+    pin = current_pin()
+    notes = []
+
+    # --- cel ---
+    if days is None:
+        target, label = "rolling", "rolling (aktualne repozytoria Archa)"
+        mirror = ROLLING.read_text() if ROLLING.exists() else \
+            "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n"
+    else:
+        d = today - dt.timedelta(days=days)
+        for _ in range(4):
+            target = d.strftime("%Y/%m/%d")
+            if archive_ok(target):
+                break
+            notes.append(f"Snapshot {target} nie istnieje w archiwum, cofam o dzień.")
+            d -= dt.timedelta(days=1)
+        else:
+            sys.exit("Nie znaleziono snapshotu w archiwum (4 próby).")
+        label = f"archiwum {target} ({days} dni wstecz)"
+        mirror = f"Server = {ARCHIVE}/{target}/$repo/os/$arch\n"
+        if pin and target < pin:
+            notes.append(f"UWAGA: cel {target} jest WCZEŚNIEJSZY niż obecny pin {pin}. "
+                         "pacman -Su nie zrobi downgrade'u, sys-update odmówi.")
+        if pin and target == pin:
+            notes.append("Cel równy obecnemu pinowi: nic się nie zmieni.")
+
+    # --- tymczasowa baza pacmana ---
+    db = work / "db"
+    (db / "sync").mkdir(parents=True)
+    (db / "local").symlink_to("/var/lib/pacman/local")
+    ml = work / "mirrorlist"
+    ml.write_text(mirror)
+    conf = work / "pacman.conf"
+    conf.write_text(Path("/etc/pacman.conf").read_text().replace(
+        "Include = /etc/pacman.d/mirrorlist", f"Include = {ml}"))
+    base = ["pacman", "--config", str(conf), "--dbpath", str(db), "--logfile", str(work / "log")]
+    first = next(l.split("=", 1)[1].strip() for l in mirror.splitlines() if l.startswith("Server"))
+    for repo in sync_repos():
+        url = first.replace("$repo", repo).replace("$arch", "x86_64") + f"/{repo}.db"
+        try:
+            (db / "sync" / f"{repo}.db").write_bytes(http(url, timeout=120))
+        except Exception as e:  # noqa: BLE001
+            sys.exit(f"Nie mogę pobrać {url}: {e}")
+
+    rc, qu = run(base + ["-Qu"])
+    updates = []
+    for line in qu.splitlines():
+        m = re.match(r"(\S+) (\S+) -> (\S+)", line)
+        if m:
+            updates.append(m.groups())
+    names = {u[0] for u in updates}
+
+    rc_sup, sup = run(base + ["-Sup", "--print-format", "%n|%v|%s|%r"], timeout=120)
+    sup_rows = [l.split("|") for l in sup.splitlines() if l.count("|") == 3]
+    new_deps = [r for r in sup_rows if r[0] not in names]
+    dl = sum(int(r[2]) for r in sup_rows if r[2].isdigit())
+    resolve_err = "" if rc_sup == 0 else sup
+
+    # --- nagłówek ---
+    rep.append(f"# Przegląd update'u systemu — {today}\n")
+    rep.append(f"- Obecny pin repozytoriów: {pin or '(brak)'}")
+    rep.append(f"- Cel: {label}")
+    rep.append(f"- Pakietów do aktualizacji: {len(updates)}, nowych zależności: {len(new_deps)}, "
+               f"do pobrania: {dl/1e6:.0f} MB")
+    for n in notes:
+        rep.append(f"- {n}")
+    rep.append("- Bazy pobrane bez weryfikacji podpisów (tylko analiza, nic nie jest instalowane).")
+
+    section(rep, "Rozwiązywanie zależności (pacman -Sup na docelowych bazach)",
+            "OK, brak konfliktów." if not resolve_err else f"BŁĄD (exit {rc_sup}):\n{resolve_err}")
+
+    # --- kluczowe ---
+    key = [u for u in updates if WATCH.match(u[0])]
+    section(rep, "Kluczowe pakiety (lista obserwowanych)",
+            "\n".join(f"{n}: {o} -> {v}" for n, o, v in key))
+    chain = [u for u in updates if u[0] in BOOT_CHAIN]
+    section(rep, "Łańcuch bootu (kernel, initramfs, limine, btrfs)",
+            "\n".join(f"{n}: {o} -> {v}" for n, o, v in chain)
+            or "Bez zmian w pakietach repo łańcucha bootu.")
+    section(rep, "Wszystkie aktualizacje",
+            "\n".join(f"{n}: {o} -> {v}" for n, o, v in sorted(updates)))
+    section(rep, "Nowe zależności dociągane przez update",
+            "\n".join(f"{r[3]}/{r[0]} {r[1]}" for r in new_deps))
+
+    # --- AUR ---
+    rc, foreign = run(["pacman", "-Qm"])
+    section(rep, "Pakiety obce / AUR zainstalowane", foreign)
+    aur_pending = ""
+    if shutil.which("yay"):
+        rc, aur_pending = run(["yay", "-Qua"], timeout=90)
+    section(rep, "AUR: dostępne aktualizacje (yay -Qua; AUR NIE jest przypięty)",
+            aur_pending or "brak lub yay niedostępny")
+    hit = sorted(BOOT_CHAIN_AUR & {l.split()[0] for l in aur_pending.splitlines() if l.strip()})
+    if hit:
+        section(rep, "UWAGA: AUR w łańcuchu bootu ma update", ", ".join(hit))
+    # które pakiety obce zależą od pakietów, które się zmieniają
+    rc, qi = run(["pacman", "-Qmi"])
+    dep_hits = []
+    for blk in qi.split("\n\n"):
+        nm = re.search(r"^Name\s*:\s*(\S+)", blk, re.M)
+        dp = re.search(r"^Depends On\s*:\s*(.+)$", blk, re.M)
+        if nm and dp:
+            ds = {re.split(r"[<>=:]", x)[0] for x in dp.group(1).split() if x != "None"}
+            h = sorted(ds & names)
+            if h:
+                dep_hits.append(f"{nm.group(1)} zależy od zmienianych: {', '.join(h)}")
+    section(rep, "Pakiety AUR zależne od aktualizowanych pakietów (kandydaci do przebudowy)",
+            "\n".join(dep_hits))
+
+    # --- newsy ---
+    try:
+        since = dt.datetime.strptime(pin, "%Y/%m/%d").date() if pin else today - dt.timedelta(days=45)
+        tdate = today if target == "rolling" else dt.datetime.strptime(target, "%Y/%m/%d").date()
+        items = get_news(since)
+        txt = []
+        for d, title, link, body in items:
+            tag = "" if d <= tdate else " [PO DACIE CELU, informacyjnie]"
+            txt.append(f"### {d} {title}{tag}\n{link}\n{body[:2500]}")
+        section(rep, f"Newsy Archa od {since}", "\n\n".join(txt) or "Brak newsów w tym okresie.")
+    except Exception as e:  # noqa: BLE001
+        section(rep, "Newsy Archa", f"Nie udało się pobrać: {e}")
+
+    # --- Hyprland ---
+    hy = next((u for u in updates if u[0] == "hyprland"), None)
+    if hy:
+        o, n = re.sub(r"-\d+$", "", hy[1]), re.sub(r"-\d+$", "", hy[2])
+        try:
+            section(rep, f"Hyprland {o} -> {n}: notatki wydań", hypr_releases(o, n))
+        except Exception as e:  # noqa: BLE001
+            section(rep, "Hyprland: notatki wydań", f"Nie udało się pobrać: {e}")
+    else:
+        section(rep, "Hyprland", "Bez zmiany wersji.")
+
+    # --- stan lokalny ---
+    loc = []
+    rc, o = run(["hyprctl", "version", "-j"]); loc.append(f"hyprctl version: {o[:200]}")
+    rc, o = run(["hyprctl", "configerrors"]); loc.append(f"hyprctl configerrors: {o or 'brak'}")
+    rc, o = run(["hyprpm", "list"]); loc.append(f"hyprpm list:\n{o}")
+    rc, o = run(["systemctl", "--failed", "--no-legend"]); loc.append(f"systemctl --failed: {o or 'brak'}")
+    rc, o = run(["pacman", "-Q", "linux", "linux-lts", "limine", "quickshell", "qt6-base", "hyprland"])
+    loc.append(f"zainstalowane:\n{o}")
+    rc, o = run(["efibootmgr"]); loc.append(f"efibootmgr:\n{o}")
+    section(rep, "Stan lokalny przed update'em", "\n".join(loc))
+
+    rc, o = run(["df", "-h", "/", "/boot"])
+    mid = Path("/etc/machine-id").read_text().strip()
+    rc, o2 = run(["sudo", "-n", "du", "-sh", f"/boot/{mid}"])
+    rc, o3 = run(["sudo", "-n", "ls", "-la", f"/boot/{mid}/linux"])
+    section(rep, "Miejsce (ESP ma 1G, bez fallbacku initramfs)",
+            f"{o}\n\n/boot/<machine-id>: {o2}\n{o3}\n(błąd sudo = okno sudo zamknięte, dane o ESP niepełne)")
+    rc, o = run(["snapper", "-c", "root", "list", "--columns", "number,type,date,description"])
+    section(rep, "Snapshoty snappera (ostatnie 12)", "\n".join(o.splitlines()[-12:]))
+    rc, o = run(["sudo", "-n", "grep", "-c", "^\\s*///\\|^/", "/boot/limine.conf"])
+    section(rep, "Wpisy w /boot/limine.conf (liczba linii-nagłówków)", o)
+
+    # --- konfiguracja do przejrzenia ---
+    cfg = [
+        "~/.config/hypr/  (w tym custom/ z ~/impasto-local/hypr-custom/, config w Lua)",
+        f"{LOCAL}/patches/quickshell/*.patch  (łatki na QML; sprawdź przy zmianie quickshell/qt6)",
+        "~/.config/quickshell/",
+        "/etc/default/limine, /etc/mkinitcpio.conf",
+        f"{LOCAL}/bin/sys-update",
+    ]
+    section(rep, "Miejsca do przejrzenia pod kątem zmian z tego update'u", "\n".join(cfg))
+    return "\n".join(rep), target
+
+
+PROMPT = """Oceń ryzyko planowanego update'u systemu. Dane zebrał skrypt sys-update-review, \
+raport jest w pliku: {report}
+
+Zasady:
+- Pracuj WYŁĄCZNIE do odczytu. Nie uruchamiaj pacmana ani yay w trybie zmieniającym, nie edytuj \
+plików systemu, nie zmieniaj mirrorlisty, nie uruchamiaj sys-update.
+- Najpierw przeczytaj cały raport. Potem, gdy to potrzebne, przeczytaj konfigurację wskazaną na \
+końcu raportu (config Hyprlanda w Lua, łatki quickshella, /etc/default/limine) i porównaj ją \
+z notatkami wydań i newsami. Szukaj usuniętych/zmienionych opcji, łatek, które mogą się przestać \
+aplikować, wpisów newsów wymagających ręcznej akcji, miejsca na ESP (1G, bez fallbacku).
+- Skoki wersji kernela, limine, mkinitcpio, btrfs-progs i AUR limine-* oceniaj osobno jako ryzyko \
+łańcucha bootu: to są rzeczy, których rollback ze snapshotu nie cofa (ESP poza btrfs).
+- Przy skokach, o których raport nie mówi wystarczająco (np. mesa, qt6), możesz poszukać zgłoszeń \
+regresji w sieci. Podaj źródło albo napisz, że nic nie znalazłeś.
+
+Odpowiedz po polsku, zwięźle, w tej kolejności:
+1. Werdykt: GO / GO Z ZASTRZEŻENIAMI / NO-GO (+ jedno zdanie dlaczego).
+2. Ryzyka, od największego, każde z odwołaniem do konkretnego pakietu/newsa/pliku.
+3. Co zrobić PRZED update'em (konkretne komendy; wymień, czy trzeba linux-lts, kopię limine.conf).
+4. Co sprawdzić PO update'cie, przed rebootem.
+5. Czego nie dało się ocenić z dostępnych danych.
+Nie zgaduj: jeśli czegoś nie wiesz, napisz to wprost.
+"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("days", nargs="?", type=int, help="ile dni wstecz (brak = rolling)")
+    ap.add_argument("--no-agent", action="store_true", help="tylko raport")
+    ap.add_argument("--print", dest="oneshot", action="store_true",
+                    help="agent odpowiada jednorazowo i wychodzi")
+    args = ap.parse_args()
+    if args.days is not None and args.days < 0:
+        ap.error("liczba dni musi być >= 0")
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="sys-review-") as tmp:
+        print("Zbieram dane (pobieram bazy pacmana do katalogu tymczasowego)...", file=sys.stderr)
+        report, target = build_report(args.days, Path(tmp))
+
+    tag = "rolling" if target == "rolling" else target.replace("/", "")
+    path = STATE / f"review-{dt.datetime.now():%Y%m%d-%H%M}-{tag}.md"
+    path.write_text(report)
+    for old in sorted(STATE.glob("review-*.md"))[:-10]:
+        old.unlink()
+    print(f"Raport: {path}  ({len(report)//1000} kB)", file=sys.stderr)
+
+    if args.no_agent:
+        print(report)
+    else:
+        hermes = shutil.which("hermes")
+        if not hermes:
+            sys.exit(f"Brak komendy hermes w PATH. Raport leży w {path}")
+        pf = STATE / "review-prompt.md"
+        pf.write_text(PROMPT.format(report=path))
+        cmd = [hermes, "chat", "--query-file", str(pf)]
+        if args.oneshot:
+            cmd.append("--oneshot")
+        os.execv(hermes, cmd)
+
+    if target != "rolling":
+        print(f"\nJeśli GO: sys-update {target}", file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()
