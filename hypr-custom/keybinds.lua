@@ -49,3 +49,43 @@ hl.define_submap("resize", function()
     hl.bind("escape", hl.dsp.submap("reset"))
     hl.bind("Return", hl.dsp.submap("reset"))
 end)
+
+-- · SUPER + SHIFT + [1-9,0] sends the window to that workspace (the author moved it
+-- · to SUPER+ALT+number). Same numbering as the author's modules/keybinds.lua:
+-- · a screen's own ten when the shell writes "screen" to the workspaces file,
+-- · otherwise the shared ten. Copy of his screen_order/screen_base, as his are local.
+local function screen_order()
+    local state = os.getenv("XDG_STATE_HOME") or (os.getenv("HOME") .. "/.local/state")
+    local file  = io.open(state .. "/quickshell/workspaces")
+    if not file then
+        return nil
+    end
+    local lines = {}
+    for line in file:lines() do
+        if line ~= "" and line:sub(1, 1) ~= "#" then
+            lines[#lines + 1] = line
+        end
+    end
+    file:close()
+    if lines[1] ~= "screen" then
+        return nil
+    end
+    return { table.unpack(lines, 2) }
+end
+
+local function screen_base(monitor)
+    local order = monitor and screen_order()
+    for position, name in ipairs(order or {}) do
+        if name == monitor.name then
+            return (position - 1) * 10
+        end
+    end
+    return 0
+end
+
+for i = 1, 10 do
+    local key = i % 10  -- 10 maps to the 0 key
+    hl.bind(mainMod .. " + SHIFT + " .. key, function()
+        hl.dispatch(hl.dsp.window.move({ workspace = screen_base(hl.get_active_monitor()) + i }))
+    end, { description = "Workspaces · Move the window to workspace " .. i .. " (SUPER+SHIFT)" })
+end
