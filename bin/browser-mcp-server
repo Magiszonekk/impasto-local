@@ -97,6 +97,7 @@ class BrowserSession:
 class BrowserManager:
     def __init__(self) -> None:
         self._camoufox: AsyncCamoufox | None = None
+        self._start_lock = asyncio.Lock()
         self.browser: Browser | None = None
         self.sessions: dict[str, BrowserSession] = {}
         self.lock: asyncio.Lock | None = None
@@ -109,6 +110,11 @@ class BrowserManager:
                 str(Path.home() / ".hermes/cache/scratch/browser-mcp-screenshots"),
             )
         ).expanduser()
+
+    async def ensure_started(self) -> None:
+        async with self._start_lock:
+            if self.browser is None:
+                await self.start()
 
     async def start(self) -> None:
         self.lock = asyncio.Lock()
@@ -279,11 +285,12 @@ manager = BrowserManager()
 
 @asynccontextmanager
 async def lifespan(_: FastMCP):
-    await manager.start()
-    try:
-        yield {}
-    finally:
-        await manager.stop()
+    # FastMCP runs this once per connected MCP client, not once per process.
+    # Start the browser only the first time and never stop it when a client
+    # disconnects: that would kill every other client's sessions. On service
+    # shutdown systemd removes the whole cgroup, including Firefox.
+    await manager.ensure_started()
+    yield {}
 
 
 mcp = FastMCP(
