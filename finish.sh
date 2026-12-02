@@ -47,6 +47,15 @@ command -v claude >/dev/null || curl -fsSL https://claude.ai/install.sh | bash
 step "Hermes Agent"
 command -v hermes >/dev/null || curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --non-interactive
 
+step "Hermes profile update-checker (sys-update-review)"
+if command -v hermes >/dev/null; then
+    hermes profile list 2>/dev/null | grep -qw update-checker \
+        || hermes profile create update-checker --clone \
+            --description "Ocenia ryzyko aktualizacji Arch Linux (przypięte archiwum) na podstawie raportu sys-update-review. Tylko do odczytu, nie zgaduje." \
+        || warn "update-checker profile was not created; run it by hand"
+    d="${HERMES_HOME:-$HOME/.hermes}/profiles/update-checker"
+    [[ -d $d ]] && install -m 644 "$HERE/hermes/update-checker.SOUL.md" "$d/SOUL.md"
+fi
 step "herdr"
 command -v herdr >/dev/null || curl -fsSL https://releases.herdr.dev/app/install.sh | sh
 

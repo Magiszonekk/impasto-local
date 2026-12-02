@@ -269,7 +269,11 @@ def build_report(days, work):
 
     # --- stan lokalny ---
     loc = []
-    rc, o = run(["hyprctl", "version", "-j"]); loc.append(f"hyprctl version: {o[:200]}")
+    rc, o = run(["hyprctl", "version", "-j"])
+    try:
+        loc.append(f"hyprctl version: {json.loads(o)['version']}")
+    except Exception:  # noqa: BLE001
+        loc.append(f"hyprctl version: (niedostępne) {o[:120]}")
     rc, o = run(["hyprctl", "configerrors"]); loc.append(f"hyprctl configerrors: {o or 'brak'}")
     rc, o = run(["hyprpm", "list"]); loc.append(f"hyprpm list:\n{o}")
     rc, o = run(["systemctl", "--failed", "--no-legend"]); loc.append(f"systemctl --failed: {o or 'brak'}")
@@ -280,10 +284,12 @@ def build_report(days, work):
 
     rc, o = run(["df", "-h", "/", "/boot"])
     mid = Path("/etc/machine-id").read_text().strip()
-    rc, o2 = run(["sudo", "-n", "du", "-sh", f"/boot/{mid}"])
-    rc, o3 = run(["sudo", "-n", "ls", "-la", f"/boot/{mid}/linux"])
+    rc2, o2 = run(["sudo", "-n", "du", "-sh", f"/boot/{mid}"])
+    rc3, o3 = run(["sudo", "-n", "ls", "-la", f"/boot/{mid}/linux"])
+    warn = "" if rc2 == 0 and rc3 == 0 else \
+        "\nUWAGA: sudo -n nie zadziałało (okno sudo zamknięte), dane o zawartości ESP są niepełne."
     section(rep, "Miejsce (ESP ma 1G, bez fallbacku initramfs)",
-            f"{o}\n\n/boot/<machine-id>: {o2}\n{o3}\n(błąd sudo = okno sudo zamknięte, dane o ESP niepełne)")
+            f"{o}\n\n/boot/<machine-id>: {o2}\n{o3}{warn}")
     rc, o = run(["snapper", "-c", "root", "list", "--columns", "number,type,date,description"])
     section(rep, "Snapshoty snappera (ostatnie 12)", "\n".join(o.splitlines()[-12:]))
     rc, o = run(["sudo", "-n", "grep", "-c", "^\\s*///\\|^/", "/boot/limine.conf"])
@@ -301,29 +307,10 @@ def build_report(days, work):
     return "\n".join(rep), target
 
 
-PROMPT = """Oceń ryzyko planowanego update'u systemu. Dane zebrał skrypt sys-update-review, \
-raport jest w pliku: {report}
-
-Zasady:
-- Pracuj WYŁĄCZNIE do odczytu. Nie uruchamiaj pacmana ani yay w trybie zmieniającym, nie edytuj \
-plików systemu, nie zmieniaj mirrorlisty, nie uruchamiaj sys-update.
-- Najpierw przeczytaj cały raport. Potem, gdy to potrzebne, przeczytaj konfigurację wskazaną na \
-końcu raportu (config Hyprlanda w Lua, łatki quickshella, /etc/default/limine) i porównaj ją \
-z notatkami wydań i newsami. Szukaj usuniętych/zmienionych opcji, łatek, które mogą się przestać \
-aplikować, wpisów newsów wymagających ręcznej akcji, miejsca na ESP (1G, bez fallbacku).
-- Skoki wersji kernela, limine, mkinitcpio, btrfs-progs i AUR limine-* oceniaj osobno jako ryzyko \
-łańcucha bootu: to są rzeczy, których rollback ze snapshotu nie cofa (ESP poza btrfs).
-- Przy skokach, o których raport nie mówi wystarczająco (np. mesa, qt6), możesz poszukać zgłoszeń \
-regresji w sieci. Podaj źródło albo napisz, że nic nie znalazłeś.
-
-Odpowiedz po polsku, zwięźle, w tej kolejności:
-1. Werdykt: GO / GO Z ZASTRZEŻENIAMI / NO-GO (+ jedno zdanie dlaczego).
-2. Ryzyka, od największego, każde z odwołaniem do konkretnego pakietu/newsa/pliku.
-3. Co zrobić PRZED update'em (konkretne komendy; wymień, czy trzeba linux-lts, kopię limine.conf).
-4. Co sprawdzić PO update'cie, przed rebootem.
-5. Czego nie dało się ocenić z dostępnych danych.
-Nie zgaduj: jeśli czegoś nie wiesz, napisz to wprost.
-"""
+# Zasady pracy recenzenta (tylko odczyt, nie zgaduje, format odpowiedzi) siedzą w SOUL.md
+# profilu PROFILE, nie tutaj. Prompt podaje tylko, co ma ocenić.
+PROFILE = os.environ.get("SYS_UPDATE_REVIEW_PROFILE", "update-checker")
+PROMPT = "Oceń update opisany w raporcie: {report}\n"
 
 
 def main():
@@ -356,7 +343,7 @@ def main():
             sys.exit(f"Brak komendy hermes w PATH. Raport leży w {path}")
         pf = STATE / "review-prompt.md"
         pf.write_text(PROMPT.format(report=path))
-        cmd = [hermes, "chat", "--query-file", str(pf)]
+        cmd = [hermes, "-p", PROFILE, "chat", "--query-file", str(pf)]
         if args.oneshot:
             cmd.append("--oneshot")
         os.execv(hermes, cmd)
