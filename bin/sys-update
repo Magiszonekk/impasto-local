@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
 # Monthly system update from a pinned Arch Linux Archive snapshot.
-# Usage: sys-update            -> moves the date to the 1st of the current month
-#        sys-update YYYY/MM/DD -> moves it to the given date (e.g. an urgent fix)
-# After the packages it calls ~/impasto-local/update.sh --after-system-update:
-# that pulls the author and the local overlay only when they actually moved,
-# rebuilds the plugins after a Hyprland change and re-applies my patches.
+# Usage: sys-update               -> moves the date to the 1st of the current month
+#        sys-update YYYY/MM/DD    -> moves it to the given date (e.g. an urgent fix)
+#        sys-update --check [date]-> read-only preflight (space, archive, impasto news,
+#                                    would my patches still apply), changes nothing
+#
+# Flow (patterns borrowed from Omarchy's `omarchy update`):
+#   preflight (lock, free space on / and /boot, archive date, impasto + overlay + patch dry-run)
+#   -> paccache -rk2 -> labelled snapper snapshot that must show up in Limine
+#   -> keys -> pacman -Su inside a systemd scope (survives a systemd re-exec) -> AUR
+#   -> boot verification (initcpio log, kernel/initramfs hashes in limine.conf, limine binary)
+#   -> impasto-local/update.sh --after-system-update (pull author + overlay, re-apply patches)
+#   -> .pacnew report and summary.
+# Every step that can fail asks what to do next (retry / continue / abort) and sends a notification.
 set -euo pipefail
 
 MIRRORLIST="${MIRRORLIST:-/etc/pacman.d/mirrorlist}"
 ARCHIVE=https://archive.archlinux.org/repos
+PACMAN_LOG="${PACMAN_LOG:-/var/log/pacman.log}"
+LIMINE_CONF="${LIMINE_CONF:-/boot/limine.conf}"
+BOOT_DIR="${BOOT_DIR:-/boot}"
+MIN_FREE_ROOT_GB="${MIN_FREE_ROOT_GB:-10}"
+MIN_FREE_BOOT_MB="${MIN_FREE_BOOT_MB:-150}"
 # The impasto directory (a clean clone of the author's repo; my changes are in ~/impasto-local).
 IMPASTO_DIR="${IMPASTO_DIR:-$HOME/impasto}"
 IMPASTO_LOCAL_DIR="${IMPASTO_LOCAL_DIR:-$HOME/impasto-local}"
@@ -16,7 +29,37 @@ IMPASTO_LOCAL_DIR="${IMPASTO_LOCAL_DIR:-$HOME/impasto-local}"
 IMPASTO_REBUILD_CMD="${IMPASTO_REBUILD_CMD:-./setup plugins}"
 
 c_b=$'\e[1m'; c_g=$'\e[32m'; c_y=$'\e[33m'; c_r=$'\e[31m'; c_0=$'\e[0m'
-die() { echo "${c_r}ERROR:${c_0} $*" >&2; exit 1; }
+step() { echo; echo "${c_b}==> $*${c_0}"; }
+warn() { echo "${c_y}$*${c_0}" >&2; }
+notify() { # notify <urgency> <title> <body>: best effort, never fails the script
+  command -v notify-send >/dev/null && notify-send -u "$1" -a sys-update "$2" "$3" 2>/dev/null || true
+}
+die() { echo "${c_r}ERROR:${c_0} $*" >&2; notify critical "sys-update" "$*"; exit 1; }
+
+# choose <prompt> <key:label>...  -> prints the chosen key. The LAST option is the default
+# (and the answer when there is no terminal), so put the safe choice last.
+choose() {
+  local prompt=$1; shift
+  local opts=("$@") last=${*: -1} keys="" o ans
+  for o in "${opts[@]}"; do keys+="${o%%:*}"; done
+  if [[ ! -t 0 ]]; then echo "${last%%:*}"; return; fi
+  {
+    echo "${c_y}$prompt${c_0}"
+    for o in "${opts[@]}"; do echo "   [${o%%:*}] ${o#*:}"; done
+  } >&2
+  while :; do
+    read -rp "   > " ans || { echo "${last%%:*}"; return; }
+    ans=${ans:-${last%%:*}}
+    if [[ ${#ans} -eq 1 && $keys == *"$ans"* ]]; then echo "$ans"; return; fi
+  done
+}
+
+CHECK_ONLY=0
+if [[ ${1:-} == --check ]]; then CHECK_ONLY=1; shift; fi
+
+# One update at a time.
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/sys-update.lock"
+flock -n 9 || die "another sys-update is already running."
 
 cur=$(grep -oE 'archive\.archlinux\.org/repos/[0-9]{4}/[0-9]{2}/[0-9]{2}' "$MIRRORLIST" | head -1 | cut -d/ -f3-) \
   || die "$MIRRORLIST has no pinned archive date."
@@ -34,53 +77,239 @@ if [[ "$new" < "$cur" ]]; then
   exit 1
 fi
 
+# ---------------------------------------------------------------- preflight
+step "Preflight"
+free_root_kb=$(df --output=avail -k / | tail -1 | tr -d ' ')
+(( free_root_kb >= MIN_FREE_ROOT_GB * 1024 * 1024 )) \
+  || die "less than ${MIN_FREE_ROOT_GB} GB free on / ($((free_root_kb / 1024 / 1024)) GB). Free space first (snapper delete, paccache)."
+free_boot_kb=$(df --output=avail -k "$BOOT_DIR" | tail -1 | tr -d ' ')
+(( free_boot_kb >= MIN_FREE_BOOT_MB * 1024 )) \
+  || die "less than ${MIN_FREE_BOOT_MB} MB free on $BOOT_DIR ($((free_boot_kb / 1024)) MB). A new kernel + initramfs would not fit."
+echo "free: / $((free_root_kb / 1024 / 1024)) GB, $BOOT_DIR $((free_boot_kb / 1024)) MB"
+
 code=$(curl -s -o /dev/null -w '%{http_code}' "$ARCHIVE/$new/core/os/x86_64/core.db" || true)
 [[ "$code" == 200 ]] || die "Snapshot $new does not exist in the archive (HTTP $code)."
 
 hypr_new=$(curl -s "$ARCHIVE/$new/extra/os/x86_64/extra.db" | bsdtar -tf - 2>/dev/null | grep -oE '^hyprland-[0-9][^/]*' | head -1 | sed 's/^hyprland-//') || true
 echo "${c_b}Hyprland in the new snapshot:${c_0} ${hypr_new:-?}  (installed: $(pacman -Q hyprland 2>/dev/null | cut -d' ' -f2 || echo none))"
 
+echo "${c_b}impasto / overlay / patches (dry run on a temporary copy):${c_0}"
+patches_ok=1
+if [[ -x "$IMPASTO_LOCAL_DIR/update.sh" ]]; then
+  CHECK_ALWAYS=1 "$IMPASTO_LOCAL_DIR/update.sh" --check || patches_ok=0
+else
+  warn "$IMPASTO_LOCAL_DIR/update.sh is missing: no overlay check."
+fi
+if (( ! patches_ok )); then
+  warn "Some of my patches will NOT apply to the author's new version. The system update itself is not affected,"
+  warn "but the patched Quickshell bits (buttons, tooltips) would be missing until the patch is fixed."
+  if (( CHECK_ONLY )); then exit 1; fi
+  case $(choose "How to proceed?" "c:continue anyway, fix the patches afterwards" "a:abort") in
+    a) echo "Cancelled."; exit 1 ;;
+  esac
+fi
+
+if (( CHECK_ONLY )); then echo "${c_g}Preflight finished, nothing changed.${c_0}"; exit 0; fi
+
 read -rp "Continue with the update? [y/N] " ans
 [[ "$ans" =~ ^[yY]$ ]] || { echo "Cancelled."; exit 0; }
+
+sudo -v || die "sudo is not available (open the sudo window first)."
 
 ver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
 linux_before=$(ver linux); hypr_before=$(ver hyprland); hypr_changed=0
 last_snap_before=$(snapper -c root --csvout list --columns number 2>/dev/null | tail -1 || echo 0)
+[[ "$last_snap_before" =~ ^[0-9]+$ ]] || last_snap_before=0
 
-echo "${c_b}==> Moving the date in mirrorlist${c_0}"
+# ---------------------------------------------------------------- cache + snapshot
+# Before the snapshot: the cache lives on the snapshotted subvolume, so pruning afterwards frees nothing.
+step "Pruning the package cache (keeping 2 versions)"
+sudo paccache -rk2 || warn "paccache failed (not fatal)."
+
+# A snapshot only counts when snapper made it AND limine-snapper-sync put it in the boot menu.
+make_snapshot() {
+  local n
+  n=$(sudo snapper -c root create -c number -d "sys-update: przed $cur -> $new" --print-number) || return 1
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  echo "snapper snapshot #$n created; waiting for it to appear in the Limine menu..."
+  local i
+  for i in $(seq 1 30); do
+    if sudo grep -q "snapshots/$n/snapshot" "$LIMINE_CONF" 2>/dev/null; then
+      echo "${c_g}snapshot #$n is bootable from Limine.${c_0}"; SNAP_NUM=$n; return 0
+    fi
+    sleep 1
+  done
+  SNAP_NUM=$n
+  warn "snapshot #$n exists but is NOT in $LIMINE_CONF after 30 s (limine-snapper-sync problem?)."
+  return 2
+}
+
+SNAP_NUM=""
+step "Snapshot before the update"
+while :; do
+  rc=0; make_snapshot || rc=$?
+  (( rc == 0 )) && break
+  if (( rc == 1 )); then msg="snapper could not create a snapshot."; else msg="the snapshot exists, but is not in the boot menu."; fi
+  notify critical "sys-update: snapshot" "$msg Waiting for your decision in the terminal."
+  case $(choose "Snapshot problem: $msg" \
+      "r:retry (check: systemctl status limine-snapper-sync; snapper -c root list)" \
+      "c:continue WITHOUT a verified rollback point (snap-pac may still try its own)" \
+      "a:abort, nothing has been changed yet") in
+    r) ;;
+    c) warn "Continuing without a verified snapshot."; break ;;
+    a) echo "Cancelled."; exit 1 ;;
+  esac
+done
+
+# ---------------------------------------------------------------- packages
+log_start=$(stat -c %s "$PACMAN_LOG" 2>/dev/null || echo 0)
+
+restore_mirrorlist() { sudo sed -i -E "s#(archive\.archlinux\.org/repos/)[0-9]{4}/[0-9]{2}/[0-9]{2}#\1$cur#" "$MIRRORLIST"; }
+
+step "Moving the date in mirrorlist"
 sudo sed -i -E "s#(archive\.archlinux\.org/repos/)[0-9]{4}/[0-9]{2}/[0-9]{2}#\1$new#" "$MIRRORLIST"
 grep -E '^Server' "$MIRRORLIST"
 
-echo "${c_b}==> Updating keys${c_0}"
-sudo pacman -Sy --needed --noconfirm archlinux-keyring
-echo "${c_b}==> Full update (snap-pac takes pre/post snapshots)${c_0}"
-sudo pacman -Su
+# systemd-run --scope: upgrading systemd re-execs the managers and can SIGKILL a pacman living in
+# a user-session scope, leaving the transaction half done. A system scope survives that.
+pac() {
+  if [[ -d /run/systemd/system && ! -L /run/systemd/system ]]; then
+    sudo systemd-run --scope --quiet --collect pacman "$@"
+  else
+    sudo pacman "$@"
+  fi
+}
+
+pac_stage() { # pac_stage <label> <pacman args...>; asks what to do on failure
+  local label=$1; shift
+  step "$label"
+  while :; do
+    if pac "$@"; then return 0; fi
+    notify critical "sys-update: pacman" "$label failed. Waiting for your decision in the terminal."
+    case $(choose "pacman failed during: $label" \
+        "r:retry" \
+        "m:put the old date ($cur) back in mirrorlist and abort" \
+        "a:abort and leave everything as it is (rollback: snapshot #${SNAP_NUM:-?} in the Limine menu)") in
+      r) ;;
+      m) restore_mirrorlist; grep -E '^Server' "$MIRRORLIST"; exit 1 ;;
+      a) exit 1 ;;
+    esac
+  done
+}
+
+pac_stage "Updating keys" -Sy --needed --noconfirm archlinux-keyring
+pac_stage "Full update (snap-pac takes pre/post snapshots)" -Su
 
 if command -v yay >/dev/null; then
-  echo "${c_b}==> Updating the AUR${c_0}"
-  yay -Sua || echo "${c_y}yay -Sua failed: check by hand.${c_0}"
+  step "Updating the AUR"
+  while :; do
+    yay -Sua && break
+    notify normal "sys-update: AUR" "yay -Sua failed."
+    case $(choose "yay -Sua failed (AUR is not pinned and may want newer dependencies)." \
+        "r:retry" "c:continue, check the AUR by hand later") in
+      r) ;;
+      c) break ;;
+    esac
+  done
 fi
 
 linux_after=$(ver linux); hypr_after=$(ver hyprland)
-
 if [[ -n "$hypr_after" && "$hypr_before" != "$hypr_after" ]]; then
   hypr_changed=1
   echo "${c_y}==> Hyprland: $hypr_before -> $hypr_after. The impasto plugins must be rebuilt.${c_0}"
 fi
 
-echo "${c_b}==> impasto (the local overlay)${c_0}"
-if [[ -x "$IMPASTO_LOCAL_DIR/update.sh" ]]; then
-  if ! HYPR_CHANGED="$hypr_changed" "$IMPASTO_LOCAL_DIR/update.sh" --after-system-update; then
-    echo "${c_y}impasto-local/update.sh failed: check by hand.${c_0}"
+# ---------------------------------------------------------------- boot verification
+verify_boot() { # prints every problem, returns 1 when there is at least one
+  local bad=0 conf mid seg starts oks errs d k v f h p
+  conf=$(sudo cat "$LIMINE_CONF" 2>/dev/null) || { echo "  cannot read $LIMINE_CONF"; return 1; }
+
+  seg=$(tail -c "+$((log_start + 1))" "$PACMAN_LOG" 2>/dev/null || true)
+  starts=$(grep -c '==> Starting build' <<<"$seg" || true)
+  oks=$(grep -c 'Initcpio image generation successful' <<<"$seg" || true)
+  errs=$(grep -cE '==> ERROR|==> WARNING: errors were encountered' <<<"$seg" || true)
+  if (( errs > 0 || starts != oks )); then
+    echo "  initcpio: $starts build(s) started, $oks finished, $errs error line(s) in $PACMAN_LOG"; bad=1
+  else
+    echo "  initcpio: $starts build(s), all finished without errors"
   fi
+
+  mid=$(cat /etc/machine-id)
+  # /boot is root-only, so even listing it needs sudo (a plain glob silently matches nothing).
+  local checked=0
+  while read -r d; do
+    k=$(basename "$d"); [[ $k == limine_history ]] && continue
+    # kernel-id == package name (linux, linux-lts, ...); only check ones that are installed
+    pacman -Q "$k" >/dev/null 2>&1 || continue
+    checked=$((checked + 1))
+    v=$(pacman -Ql "$k" | awk '/\/vmlinuz$/{print $2; exit}')
+    if [[ -n $v ]] && ! sudo cmp -s "$v" "$d/vmlinuz"; then
+      echo "  $k: $d/vmlinuz differs from the package's $v"; bad=1
+    fi
+    for f in vmlinuz initramfs; do
+      h=$(sudo b2sum "$d/$f" 2>/dev/null | cut -d' ' -f1)
+      if [[ -z $h ]] || ! grep -q "$k/$f#$h" <<<"$conf"; then
+        echo "  $k/$f: hash in limine.conf does not match the file (or the file is missing)"; bad=1
+      fi
+    done
+  done < <(sudo find "$BOOT_DIR/$mid" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | sort)
+  if (( checked == 0 )); then
+    echo "  no installed kernel found under $BOOT_DIR/$mid (nothing to verify, which is itself wrong)"; bad=1
+  fi
+
+  while read -r p; do
+    sudo test -f "$BOOT_DIR/${p#boot():/}" || { echo "  limine.conf points at a missing file: $p"; bad=1; }
+  done < <(grep -oE 'boot\(\):/[^# ]+' <<<"$conf" | sort -u)
+
+  for f in "$BOOT_DIR/EFI/BOOT/BOOTX64.EFI" "$BOOT_DIR/EFI/limine/limine_x64.efi"; do
+    if sudo test -f "$f" && ! sudo cmp -s "$f" /usr/share/limine/BOOTX64.EFI; then
+      echo "  $f differs from the limine package (/usr/share/limine/BOOTX64.EFI)"; bad=1
+    fi
+  done
+  (( bad == 0 )) && echo "  ${c_g}boot files: kernels, initramfs, hashes, entries and the limine binary are consistent${c_0}"
+  return $bad
+}
+
+step "Verifying the boot chain (the update is not done until this passes)"
+boot_ok=1
+while :; do
+  if verify_boot; then boot_ok=1; break; fi
+  boot_ok=0
+  notify critical "sys-update: boot" "The boot chain did not pass verification. Do NOT reboot yet."
+  case $(choose "Boot verification failed. Do not reboot before this is fixed." \
+      "r:run 'sudo limine-update' (regenerates initramfs + limine.conf) and verify again" \
+      "v:show the pacman log segment of this update" \
+      "c:continue anyway (I will fix it by hand; I know the risk)" \
+      "a:stop here") in
+    r) sudo limine-update || warn "limine-update failed." ;;
+    v) tail -c "+$((log_start + 1))" "$PACMAN_LOG" | grep -E 'initcpio|ERROR|WARNING|limine' | tail -40 || true ;;
+    c) break ;;
+    a) echo "${c_r}Stopped. The boot chain is unverified; snapshot #${SNAP_NUM:-?} is the rollback point.${c_0}"; exit 1 ;;
+  esac
+done
+
+# ---------------------------------------------------------------- impasto
+step "impasto (the local overlay)"
+if [[ -x "$IMPASTO_LOCAL_DIR/update.sh" ]]; then
+  while :; do
+    if HYPR_CHANGED="$hypr_changed" "$IMPASTO_LOCAL_DIR/update.sh" --after-system-update; then break; fi
+    notify normal "sys-update: impasto" "The impasto update / patches did not finish cleanly."
+    case $(choose "impasto-local/update.sh reported a problem (see above: a patch that does not apply, a failed plugin build...)." \
+        "r:retry" "c:continue, I will fix it by hand (cd ~/impasto-local && ./update.sh)") in
+      r) ;;
+      c) break ;;
+    esac
+  done
 elif [[ -n "$IMPASTO_REBUILD_CMD" && -d "$IMPASTO_DIR" ]]; then
-  echo "${c_y}$IMPASTO_LOCAL_DIR is missing; rebuilding only the plugins${c_0}"
-  (cd "$IMPASTO_DIR" && eval "$IMPASTO_REBUILD_CMD") \
-    || echo "${c_y}plugin rebuild failed: check by hand.${c_0}"
+  warn "$IMPASTO_LOCAL_DIR is missing; rebuilding only the plugins"
+  (cd "$IMPASTO_DIR" && eval "$IMPASTO_REBUILD_CMD") || warn "plugin rebuild failed: check by hand."
 else
-  echo "${c_y}no impasto update path available: check the plugins by hand.${c_0}"
+  warn "no impasto update path available: check the plugins by hand."
 fi
 
+# ---------------------------------------------------------------- summary
+pacnew=$(sudo find /etc -name '*.pacnew' 2>/dev/null || true)
+# The first snap-pac 'pre' snapshot created after we started (state right before pacman -Su).
 first_snap=$(snapper -c root --csvout list --columns number,type,description 2>/dev/null \
   | awk -F, -v b="$last_snap_before" 'NR>1 && $1+0>b+0 && $2=="pre"{print $1; exit}')
 
@@ -89,9 +318,15 @@ echo "${c_b}===== SUMMARY =====${c_0}"
 echo "Repo snapshot: $cur -> ${c_g}$new${c_0}"
 echo "linux:    $linux_before -> $linux_after"
 echo "hyprland: ${hypr_before:-none} -> ${hypr_after:-none}"
-if [[ -n "$first_snap" ]]; then
-  echo "Rollback: snapper snapshot ${c_b}#$first_snap${c_0} (the state before the update, visible in the Limine menu → Snapshots)"
+[[ -n "$SNAP_NUM" ]] && echo "Rollback: snapper snapshot ${c_b}#$SNAP_NUM${c_0} (state before the update; Limine menu → Snapshots)"
+[[ -n "$first_snap" ]] && echo "          snap-pac 'pre' snapshot #$first_snap"
+if [[ -n "$pacnew" ]]; then
+  echo "${c_y}.pacnew files waiting to be merged (pacdiff):${c_0}"
+  sed 's/^/  /' <<<"$pacnew"
 fi
-if [[ "$linux_before" != "$linux_after" ]]; then
+if (( ! boot_ok )); then
+  echo "${c_r}The boot chain was NOT verified: fix it before rebooting.${c_0}"
+elif [[ "$linux_before" != "$linux_after" ]]; then
   echo "${c_y}The kernel changed: reboot.${c_0}"
 fi
+notify normal "sys-update finished" "$cur -> $new$([[ -n $SNAP_NUM ]] && echo ", rollback #$SNAP_NUM")"

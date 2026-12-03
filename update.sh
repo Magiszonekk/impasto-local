@@ -27,6 +27,44 @@ restore_patched() {
   ./setup files reset $paths || true
 }
 
+if [[ ${1:-} == --check ]]; then
+  # Read-only preview: what the author and the overlay changed, and whether my patches
+  # would still apply to the author's NEW version (tried on a temporary copy).
+  # Exit 1 when a patch would not apply. CHECK_ALWAYS=1 tests the patches even with no news.
+  rc=0
+  git fetch --quiet origin || warn "fetch of the author's clone failed; using the local refs"
+  git -C "$HERE" fetch --quiet origin || warn "fetch of impasto-local failed; using the local refs"
+  a=$(git rev-list --count HEAD..origin/main 2>/dev/null || echo 0)
+  o=$(git -C "$HERE" rev-list --count HEAD..origin/main 2>/dev/null || echo 0)
+  echo "impasto (author): $a new commit(s)"
+  (( a == 0 )) || git log --oneline --no-decorate HEAD..origin/main | head -15 | sed 's/^/  /'
+  echo "impasto-local:    $o new commit(s)"
+  (( o == 0 )) || git -C "$HERE" log --oneline --no-decorate HEAD..origin/main | head -15 | sed 's/^/  /'
+  [[ -z $(git -C "$HERE" status --porcelain) ]] || warn "impasto-local has uncommitted changes (the pull uses --autostash)"
+  unpushed=$(git -C "$HERE" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+  (( unpushed == 0 )) || warn "impasto-local has $unpushed commit(s) not pushed to GitHub"
+  if (( a > 0 || o > 0 )) || [[ ${CHECK_ALWAYS:-0} == 1 ]]; then
+    tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+    git archive origin/main home/.config/quickshell | tar -x -C "$tmp"
+    pdir=$HERE/patches/quickshell
+    if (( o > 0 )); then
+      mkdir -p "$tmp/p"
+      git -C "$HERE" archive origin/main patches/quickshell | tar -x -C "$tmp/p"
+      pdir=$tmp/p/patches/quickshell
+    fi
+    for p in "$pdir"/*.patch; do
+      if patch -p4 -s -d "$tmp/home/.config/quickshell" < "$p" >/dev/null 2>&1; then
+        echo "  patch ok:        $(basename "$p")"
+      else
+        warn "  WILL NOT APPLY:  $(basename "$p")  (the author changed this part)"; rc=1
+      fi
+    done
+  else
+    echo "nothing new; the patches stay as they are"
+  fi
+  exit $rc
+fi
+
 mode=full
 if [[ ${1:-} == --after-system-update ]]; then mode=hook; shift; fi
 
@@ -66,7 +104,7 @@ fi
 
 if (( overlay_new > 0 )); then
   echo "==> pulling impasto-local"
-  git -C "$HERE" pull --rebase origin main || rc=1
+  git -C "$HERE" pull --rebase --autostash origin main || rc=1
   changed=1
 fi
 
