@@ -131,14 +131,65 @@ def hypr_releases(old, new):
     return "\n\n".join(f"### Hyprland {v}\n{b}" for v, b in res) or "(brak wydań w tym przedziale)"
 
 
-def build_report(days, work):
+IMPASTO = Path(os.environ.get("IMPASTO_DIR", Path.home() / "impasto"))
+
+
+def overlay_sections(rep):
+    """Co update zrobi z impasto: łatki na nową wersję autora, nowe commity autora, config Hyprlanda."""
+    upd = LOCAL / "update.sh"
+    if upd.exists():
+        rc, o = run([str(upd), "--check"], timeout=180, env={**os.environ, "CHECK_ALWAYS": "1"})
+        section(rep, "impasto-local: update.sh --check (czy łatki nałożą się na nową wersję autora)",
+                f"exit {rc} (0 = wszystkie łatki pasują, 1 = któraś się NIE nałoży)\n{o}")
+    else:
+        section(rep, "impasto-local: update.sh --check", f"BRAK {upd}: łatek nie sprawdzono.")
+
+    if (IMPASTO / ".git").exists():
+        run(["git", "-C", str(IMPASTO), "fetch", "--quiet", "origin"], timeout=60)
+        rc, n = run(["git", "-C", str(IMPASTO), "rev-list", "--count", "HEAD..origin/main"])
+        if rc == 0 and n.strip() == "0":
+            body = "Autor nie ma nowych commitów (HEAD == origin/main)."
+        elif rc == 0:
+            _, lg = run(["git", "-C", str(IMPASTO), "log", "--oneline", "--no-decorate", "HEAD..origin/main"])
+            _, st = run(["git", "-C", str(IMPASTO), "diff", "--stat", "HEAD...origin/main"])
+            _, hd = run(["git", "-C", str(IMPASTO), "diff", "HEAD...origin/main", "--",
+                         "home/.config/hypr", "packages", "system", "setup"])
+            body = (f"{n.strip()} nowych commitów:\n{lg[:3000]}\n\n{st[-3000:]}\n\n"
+                    f"Diff w hypr/packages/system/setup (do 8 kB):\n{hd[:8000]}")
+        else:
+            body = f"Nie udało się porównać z origin/main: {n[:300]}"
+        section(rep, "impasto (autor): nowe commity, które ./setup update wciągnie", body)
+    else:
+        section(rep, "impasto (autor)", f"Brak klonu w {IMPASTO}.")
+
+    custom = LOCAL / "hypr-custom"
+    parts = []
+    for f in sorted(custom.glob("*.lua")) if custom.is_dir() else []:
+        txt = f.read_text(errors="replace")
+        parts.append(f"### {f.name}\n{txt[:6000]}" + ("\n[...obcięte]" if len(txt) > 6000 else ""))
+    section(rep, "Własny config Hyprlanda (hypr-custom/*.lua): sprawdź opcje/API pod kątem notatek wydań",
+            "\n\n".join(parts))
+
+
+def build_report(days, work, date=None):
     rep = []
     today = dt.date.today()
     pin = current_pin()
     notes = []
 
     # --- cel ---
-    if days is None:
+    if date is not None:
+        target = date
+        if not archive_ok(target):
+            sys.exit(f"Snapshot {target} nie istnieje w archiwum.")
+        label = f"archiwum {target} (podana data)"
+        mirror = f"Server = {ARCHIVE}/{target}/$repo/os/$arch\n"
+        if pin and target < pin:
+            notes.append(f"UWAGA: cel {target} jest WCZEŚNIEJSZY niż obecny pin {pin}. "
+                         "pacman -Su nie zrobi downgrade'u, sys-update odmówi.")
+        if pin and target == pin:
+            notes.append("Cel równy obecnemu pinowi: nic się nie zmieni.")
+    elif days is None:
         target, label = "rolling", "rolling (aktualne repozytoria Archa)"
         mirror = ROLLING.read_text() if ROLLING.exists() else \
             "Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch\n"
@@ -304,6 +355,7 @@ def build_report(days, work):
         f"{LOCAL}/bin/sys-update",
     ]
     section(rep, "Miejsca do przejrzenia pod kątem zmian z tego update'u", "\n".join(cfg))
+    overlay_sections(rep)
     return "\n".join(rep), target
 
 
@@ -313,20 +365,65 @@ PROFILE = os.environ.get("SYS_UPDATE_REVIEW_PROFILE", "update-checker")
 PROMPT = "Oceń update opisany w raporcie: {report}\n"
 
 
+# Kody wyjścia trybu --verdict (sys-update czyta tylko je; 0 jest jedynym "jedź dalej").
+VERDICT_CODES = {"GO": 0, "GO_Z_ZASTRZEZENIAMI": 10, "NO-GO": 11, "NIE_MOGE": 12}
+RC_AGENT_FAILED = 13
+VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(GO_Z_ZASTRZEZENIAMI|GO|NO-GO|NIE_MOGE)\s*$", re.M)
+AGENT_TIMEOUT = int(os.environ.get("SYS_UPDATE_REVIEW_TIMEOUT", "600"))
+
+
+def parse_verdict(text):
+    """Ostatnia linia 'VERDICT: X' w odpowiedzi; None gdy jej nie ma. Brak = nie ma werdyktu."""
+    found = VERDICT_RE.findall(text or "")
+    return found[-1] if found else None
+
+
+def agent_verdict(report_path):
+    """Odpala agenta bez TTY i zwraca (kod_wyjścia, tekst). Każda awaria => RC_AGENT_FAILED."""
+    hermes = shutil.which("hermes")
+    if not hermes:
+        return RC_AGENT_FAILED, "Brak komendy hermes w PATH."
+    pf = STATE / "review-prompt.md"
+    pf.write_text(PROMPT.format(report=report_path) +
+                  "\nOstatnia linia odpowiedzi MUSI mieć dokładnie postać "
+                  "'VERDICT: GO' | 'VERDICT: GO_Z_ZASTRZEZENIAMI' | 'VERDICT: NO-GO' | "
+                  "'VERDICT: NIE_MOGE' (bez markdownu, bez nic po niej).\n")
+    try:
+        p = subprocess.run([hermes, "-p", PROFILE, "chat", "--query-file", str(pf), "--oneshot", "-Q"],
+                           capture_output=True, text=True, timeout=AGENT_TIMEOUT, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return RC_AGENT_FAILED, f"Agent nie odpowiedział w {AGENT_TIMEOUT} s."
+    except Exception as e:  # noqa: BLE001
+        return RC_AGENT_FAILED, f"{type(e).__name__}: {e}"
+    out = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", p.stdout).strip()
+    if p.returncode != 0:
+        return RC_AGENT_FAILED, f"hermes zwrócił {p.returncode}:\n{out}\n{p.stderr[-500:]}"
+    v = parse_verdict(out)
+    if v is None:
+        return RC_AGENT_FAILED, out + "\n\n(brak linii 'VERDICT: ...' w odpowiedzi agenta)"
+    return VERDICT_CODES[v], out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("days", nargs="?", type=int, help="ile dni wstecz (brak = rolling)")
+    ap.add_argument("--date", metavar="RRRR/MM/DD", help="cel: konkretna data archiwum (zamiast dni wstecz)")
     ap.add_argument("--no-agent", action="store_true", help="tylko raport")
     ap.add_argument("--print", dest="oneshot", action="store_true",
                     help="agent odpowiada jednorazowo i wychodzi")
+    ap.add_argument("--verdict", action="store_true",
+                    help="dla sys-update: agent bez TTY, odpowiedź na stdout, werdykt w kodzie wyjścia "
+                         "(0 GO, 10 z zastrzeżeniami, 11 NO-GO, 12 nie mogę ocenić, 13 awaria agenta)")
     args = ap.parse_args()
     if args.days is not None and args.days < 0:
         ap.error("liczba dni musi być >= 0")
+    if args.date and (args.days is not None or not re.fullmatch(r"\d{4}/\d{2}/\d{2}", args.date)):
+        ap.error("--date przyjmuje RRRR/MM/DD i nie łączy się z liczbą dni")
 
     STATE.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="sys-review-") as tmp:
         print("Zbieram dane (pobieram bazy pacmana do katalogu tymczasowego)...", file=sys.stderr)
-        report, target = build_report(args.days, Path(tmp))
+        report, target = build_report(args.days, Path(tmp), args.date)
 
     tag = "rolling" if target == "rolling" else target.replace("/", "")
     path = STATE / f"review-{dt.datetime.now():%Y%m%d-%H%M}-{tag}.md"
@@ -335,6 +432,11 @@ def main():
         old.unlink()
     print(f"Raport: {path}  ({len(report)//1000} kB)", file=sys.stderr)
 
+    if args.verdict:
+        rc, text = agent_verdict(path)
+        (STATE / f"{path.stem}.verdict.txt").write_text(text + "\n")
+        print(text)
+        sys.exit(rc)
     if args.no_agent:
         print(report)
     else:

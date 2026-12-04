@@ -3,7 +3,13 @@
 # Usage: sys-update               -> moves the date to the 1st of the current month
 #        sys-update YYYY/MM/DD    -> moves it to the given date (e.g. an urgent fix)
 #        sys-update --check [date]-> read-only preflight (space, archive, impasto news,
-#                                    would my patches still apply), changes nothing
+#                                    would my patches still apply), changes nothing, no agent
+# Flags (before the date):
+#   (default)   the agent (sys-update-review, profile update-checker) reviews the update first:
+#               a clean GO goes ahead without a question; anything else shows the text and asks [y/N]
+#   --ask       always show the agent's summary and ask [y/N], even after a GO
+#   --no-agent  skip the agent; only the deterministic preflight, then [y/N] (the old behaviour)
+# The sudo window must be open: the agent reads /boot through sudo -n.
 #
 # Flow (patterns borrowed from Omarchy's `omarchy update`):
 #   preflight (lock, free space on / and /boot, archive date, impasto + overlay + patch dry-run)
@@ -54,8 +60,19 @@ choose() {
   done
 }
 
-CHECK_ONLY=0
-if [[ ${1:-} == --check ]]; then CHECK_ONLY=1; shift; fi
+CHECK_ONLY=0; ASK=0; USE_AGENT=1
+REVIEW_CMD="${SYS_UPDATE_REVIEW_CMD:-sys-update-review}"
+while [[ ${1:-} == --* ]]; do
+  case $1 in
+    --check)    CHECK_ONLY=1 ;;
+    --ask)      ASK=1 ;;
+    --no-agent) USE_AGENT=0 ;;
+    -h|--help)  sed -n '2,/^set -e/p' "$0" | sed '$d;s/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown flag: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+(( ! (ASK && ! USE_AGENT) )) || { echo "--ask needs the agent (it cannot be combined with --no-agent)" >&2; exit 2; }
 
 # One update at a time.
 exec 9>"${XDG_RUNTIME_DIR:-/tmp}/sys-update.lock"
@@ -111,10 +128,41 @@ fi
 
 if (( CHECK_ONLY )); then echo "${c_g}Preflight finished, nothing changed.${c_0}"; exit 0; fi
 
-read -rp "Continue with the update? [y/N] " ans
-[[ "$ans" =~ ^[yY]$ ]] || { echo "Cancelled."; exit 0; }
-
+# ---------------------------------------------------------------- agent review
+# The agent is a filter, not the safety net: the hard checks (space, snapshot in Limine, boot
+# verification) stay deterministic. Only a clean GO skips the question; everything else
+# (reservations, NO-GO, cannot judge, agent crashed/timed out/gave no verdict) shows the text and asks,
+# and without a terminal the answer is "no".
 sudo -v || die "sudo is not available (open the sudo window first)."
+go_auto=0
+if (( USE_AGENT )); then
+  step "Agent review (read-only; can take a few minutes)"
+  review_rc=0
+  review_out=$("$REVIEW_CMD" --date "$new" --verdict) || review_rc=$?
+  echo "$review_out"
+  case $review_rc in
+    0)  verdict="GO" ;;
+    10) verdict="GO WITH RESERVATIONS" ;;
+    11) verdict="NO-GO" ;;
+    12) verdict="the agent could not judge" ;;
+    *)  verdict="the review itself failed (rc=$review_rc), there is no verdict" ;;
+  esac
+  if (( review_rc == 0 )); then
+    echo "${c_g}Agent verdict: $verdict.${c_0}"
+    (( ASK )) || go_auto=1
+  else
+    echo "${c_y}Agent verdict: $verdict.${c_0}"
+    notify normal "sys-update: review" "$verdict. Waiting for your decision in the terminal."
+  fi
+fi
+
+if (( go_auto )); then
+  echo "Clean GO from the agent and no --ask: continuing without a question."
+else
+  ans=n
+  read -rp "Continue with the update? [y/N] " ans || ans=n
+  [[ "$ans" =~ ^[yY]$ ]] || { echo "Cancelled."; exit 0; }
+fi
 
 ver() { pacman -Q "$1" 2>/dev/null | cut -d' ' -f2 || true; }
 linux_before=$(ver linux); hypr_before=$(ver hyprland); hypr_changed=0

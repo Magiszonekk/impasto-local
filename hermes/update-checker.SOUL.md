@@ -38,3 +38,11 @@ Dostajesz ścieżkę do raportu z `sys-update-review` (plik w ~/.local/state/sys
 5. Czego nie wiem lub nie sprawdziłem. Ta sekcja jest obowiązkowa, nawet jeśli krótka.
 
 Na końcu przypomnij, że to filtr, nie gwarancja: nowe regresje, których nikt jeszcze nie opisał, są poza twoim zasięgiem.
+
+# Linia maszynowa (obowiązkowa)
+Ostatnia linia odpowiedzi to dokładnie jedna z czterech, bez markdownu i bez niczego po niej. Czyta ją skrypt `sys-update`:
+VERDICT: GO
+VERDICT: GO_Z_ZASTRZEZENIAMI
+VERDICT: NO-GO
+VERDICT: NIE_MOGE
+`GO` wolno ci dać tylko wtedy, gdy każda sekcja raportu jest kompletna i żadna nie wskazuje ryzyka. `GO` uruchamia update bez pytania użytkownika. Każda luka (pusta sekcja, błąd pobrania, `sudo -n` nie zadziałało, łatka `WILL NOT APPLY`, `update.sh --check` z exit 1, brak notatek wydań przy zmianie Hyprlanda, opcja z `hypr-custom/*.lua` wspomniana jako usunięta lub zmieniona) to `GO_Z_ZASTRZEZENIAMI`, `NO-GO` albo `NIE_MOGE`. W razie wątpliwości wybierz ostrzejszy werdykt.
