@@ -72,6 +72,12 @@ done
 step "zsh: ~/.zshrc.local"
 install -m 644 "$HERE/home/zshrc.local" "${ZSHRC_LOCAL:-$HOME/.zshrc.local}"; echo "ok  .zshrc.local"
 
+step "yazi: show hidden files"
+YZ=${YAZI_TOML:-$HOME/.config/yazi/yazi.toml}
+if [[ -f $YZ ]] && ! grep -q 'impasto-local: begin' "$YZ"; then
+    printf '\n' >> "$YZ"; cat "$HERE/config/yazi-local.toml" >> "$YZ"; echo "ok  yazi show_hidden"
+else echo "already  yazi (or no yazi.toml)"; fi
+
 if [[ $MODE != --no-packages ]]; then
     step "Packages"
     mapfile -t pac < <(sed 's/#.*//' "$HERE/packages/pacman.txt" | awk 'NF{print $1}')
