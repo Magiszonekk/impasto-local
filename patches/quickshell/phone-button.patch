@@ -1,13 +1,22 @@
 diff --git a/home/.config/quickshell/bar/widgets/BarChip.qml b/home/.config/quickshell/bar/widgets/BarChip.qml
-index 332cf0f..a0d41fc 100644
+index 332cf0f..a0423a1 100644
 --- a/home/.config/quickshell/bar/widgets/BarChip.qml
 +++ b/home/.config/quickshell/bar/widgets/BarChip.qml
-@@ -116,6 +116,9 @@ Item {
+@@ -112,10 +112,17 @@ Item {
+     Text {
+         anchors.centerIn: parent
+         visible: root.button
+-        text: root.door ? root.door.glyph : ""
++        // Local addition: phone audio shows a crossed-out note when there is no phone connection.
++        text: root.moduleId === "phoneaudio" ? (PhoneService.connected ? "\u{F0387}" : "\u{F0388}")
++              : (root.door ? root.door.glyph : "")
          font.family: Theme.fontMono
          font.pixelSize: Math.round(Theme.capsuleHeight * 0.44)
          color: Theme.text
-+        // Local addition: phone greyed out when adb does not see it.
-+        opacity: root.moduleId === "phone" && !PhoneService.connected ? 0.3 : 1
++        // Local addition: phone greyed out when adb does not see it; phone audio bright only while streaming.
++        opacity: root.moduleId === "phone" ? (PhoneService.connected ? 1 : 0.3)
++               : root.moduleId === "phoneaudio" ? (PhoneService.connected && PhoneService.audioActive ? 1 : 0.3)
++               : 1
 +        Behavior on opacity { NumberAnimation { duration: Theme.durationFast } }
      }
  
@@ -25,7 +34,7 @@ index 3f47dbe..90dff50 100644
  singleton GithubService      1.0 services/GithubService.qml
  singleton PackagesService    1.0 services/PackagesService.qml
 diff --git a/home/.config/quickshell/services/ModuleService.qml b/home/.config/quickshell/services/ModuleService.qml
-index 5969fba..78062ee 100644
+index 5969fba..30d1b87 100644
 --- a/home/.config/quickshell/services/ModuleService.qml
 +++ b/home/.config/quickshell/services/ModuleService.qml
 @@ -88,7 +88,7 @@ Singleton {
@@ -33,11 +42,11 @@ index 5969fba..78062ee 100644
      // whatever the island has open is in it.
      readonly property var buttonIds: ["launcher", "overview", "controls", "capture",
 -        "appearance", "notes", "board", "games", "keys", "packages", "settings", "session", "sudo", "speedtest", "vpn"]
-+        "appearance", "notes", "board", "games", "keys", "packages", "settings", "session", "sudo", "phone", "speedtest", "vpn"]
++        "appearance", "notes", "board", "games", "keys", "packages", "settings", "session", "sudo", "phone", "phoneaudio", "speedtest", "vpn"]
  
      readonly property var buttons: {
          const out = {}
-@@ -104,6 +104,13 @@ Singleton {
+@@ -104,6 +104,22 @@ Singleton {
                                  "--title", "sudo-window", Quickshell.env("HOME") + "/.local/bin/sudo-window"]) }
                  continue
              }
@@ -48,15 +57,24 @@ index 5969fba..78062ee 100644
 +                                "hl.dsp.exec_cmd(\"" + Quickshell.env("HOME") + "/.local/bin/phone\")"]) }
 +                continue
 +            }
++            // Local addition: phone audio stream only (`phone audio` toggles it); icon and dimming in BarChip.
++            if (id === "phoneaudio") {
++                out[id] = { name: "Phone audio", glyph: "\u{F0387}",
++                            action: () => {
++                                Quickshell.execDetached([Quickshell.env("HOME") + "/.local/bin/phone", "audio"])
++                                PhoneService.refreshSoon()
++                            } }
++                continue
++            }
              // Local addition: link speed test (~/.local/bin/speedtest-window).
              if (id === "speedtest") {
                  out[id] = { name: "Speed test", glyph: "󰓅",
 diff --git a/home/.config/quickshell/services/PhoneService.qml b/home/.config/quickshell/services/PhoneService.qml
 new file mode 100644
-index 0000000..7e6791f
+index 0000000..6fbc096
 --- /dev/null
 +++ b/home/.config/quickshell/services/PhoneService.qml
-@@ -0,0 +1,29 @@
+@@ -0,0 +1,52 @@
 +pragma Singleton
 +
 +import QtQuick
@@ -70,6 +88,26 @@ index 0000000..7e6791f
 +    id: root
 +
 +    property bool connected: false
++    // Czy gra strumień dźwięku z telefonu (`phone audio`, pid w $XDG_RUNTIME_DIR/phone-audio.pid).
++    property bool audioActive: false
++
++    function refreshSoon() { soon.restart() }
++
++    readonly property Timer soon: Timer {
++        interval: 1500
++        onTriggered: {
++            if (!root.probe.running) root.probe.running = true
++            if (!root.audioProbe.running) root.audioProbe.running = true
++        }
++    }
++
++    readonly property Process audioProbe: Process {
++        command: ["sh", "-c", "f=\"${XDG_RUNTIME_DIR:-/tmp}/phone-audio.pid\"; [ -f \"$f\" ] && kill -0 \"$(cat \"$f\")\" 2>/dev/null && echo 1 || echo 0"]
++        running: true
++        stdout: StdioCollector {
++            onStreamFinished: root.audioActive = text.trim() === "1"
++        }
++    }
 +
 +    readonly property Process probe: Process {
 +        command: ["sh", "-c", "ADB_MDNS_OPENSCREEN=0 timeout 5 adb devices 2>/dev/null | awk 'NR>1 && $2==\"device\"' | wc -l"]
@@ -83,7 +121,10 @@ index 0000000..7e6791f
 +        interval: 5000
 +        running: true
 +        repeat: true
-+        onTriggered: if (!root.probe.running) root.probe.running = true
++        onTriggered: {
++            if (!root.probe.running) root.probe.running = true
++            if (!root.audioProbe.running) root.audioProbe.running = true
++        }
 +    }
 +}
 diff --git a/home/.config/quickshell/shell.qml b/home/.config/quickshell/shell.qml

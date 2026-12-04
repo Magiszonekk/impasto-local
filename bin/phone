@@ -1,15 +1,39 @@
 #!/bin/bash
-# phone [pair] - łączy z telefonem przez Wireless debugging i odpala scrcpy
+# phone [audio|pair|qr] - łączy z telefonem przez Wireless debugging i odpala scrcpy
+#   (bez argumentu) = lustro ekranu + dźwięk
+#   audio = sam dźwięk telefonu na komputerze (bez okna); drugie wywołanie wyłącza
+#   qr   = parowanie kodem QR (Debugowanie bezprzewodowe → Sparuj urządzenie za pomocą kodu QR)
+#   pair = parowanie kodem 6-cyfrowym
 export ADB_MDNS_OPENSCREEN=0
 adb start-server >/dev/null 2>&1
 
 # Bez terminala (przycisk na pasku, skrót) błędy idą jako powiadomienie.
 fail() {
-    if [ -t 0 ]; then echo "$1"; read -rp "Enter..."; else notify-send -a phone "Telefon" "$1"; fi
+    if [ -t 0 ] && [ -t 1 ]; then echo "$1"; read -rp "Enter..."; else notify-send -a phone "Telefon" "$1"; fi
     exit 1
 }
 
 find_svc() { adb mdns services 2>/dev/null | awk -v t="$1" '$2==t {print $3; exit}'; }
+
+if [ "$1" = qr ]; then
+    command -v qrencode >/dev/null || { echo "Brak qrencode (sudo pacman -S qrencode)"; exit 1; }
+    name="studio-$(head -c4 /dev/urandom | xxd -p)"
+    pass=$(head -c6 /dev/urandom | xxd -p)
+    echo "Na telefonie: Debugowanie bezprzewodowe → Sparuj urządzenie za pomocą kodu QR, i zeskanuj:"
+    qrencode -t ANSIUTF8 "WIFI:T:ADB;S:$name;P:$pass;;"
+    echo "Czekam na telefon (60 s)..."
+    addr=
+    for _ in $(seq 60); do
+        addr=$(adb mdns services 2>/dev/null | awk -v n="$name" '$1==n && $2=="_adb-tls-pairing._tcp" {print $3; exit}')
+        [ -n "$addr" ] && break
+        sleep 1
+    done
+    [ -z "$addr" ] && { echo "Telefon nie ogłosił się w sieci (mDNS/ta sama sieć?). Użyj: phone pair"; exit 1; }
+    adb pair "$addr" "$pass" || fail "Parowanie nie powiodło się."
+    shift
+    # po sparowaniu telefon ogłasza usługę połączenia - daj chwilę
+    for _ in $(seq 10); do [ -n "$(find_svc _adb-tls-connect._tcp)" ] && break; sleep 1; done
+fi
 
 if [ "$1" = pair ]; then
     addr=$(find_svc _adb-tls-pairing._tcp)
@@ -21,10 +45,51 @@ if [ "$1" = pair ]; then
     shift
 fi
 
-if ! adb devices | awk 'NR>1 && $2=="device"' | grep -q .; then
-    addr=$(find_svc _adb-tls-connect._tcp)
-    [ -z "$addr" ] && fail "Nie widzę telefonu. Włącz Debugowanie bezprzewodowe (ta sama sieć WiFi)."
-    adb connect "$addr" >/dev/null 2>&1 || fail "Nie udało się połączyć z $addr (parowanie zerwane? uruchom: phone pair)"
+if [ "$1" = audio ]; then
+    shift
+    pidf="${XDG_RUNTIME_DIR:-/tmp}/phone-audio.pid"
+    if [ -f "$pidf" ] && kill -0 "$(cat "$pidf")" 2>/dev/null; then
+        kill "$(cat "$pidf")"; rm -f "$pidf"
+        notify-send -a phone "Telefon" "Dźwięk z telefonu wyłączony"
+        exit 0
+    fi
+    AUDIO_ONLY=1
 fi
 
-exec scrcpy --stay-awake --turn-screen-off --window-title Phone "$@"
+first_serial() { adb devices | awk 'NR>1 && $2=="device" {print $1; exit}'; }
+have_device() { adb devices | awk 'NR>1 && $2=="device"' | grep -q .; }
+
+# Bez terminala (przycisk/skrót): otwórz na środku konsolę z kodem QR do parowania.
+need_pairing() {
+    if [ -z "$AUDIO_ONLY" ] && { [ ! -t 0 ] || [ ! -t 1 ]; } && command -v kitty >/dev/null; then
+        PHONE_DETACH=1 exec kitty --class impasto-phone --title "Parowanie telefonu" "$0" qr
+    fi
+    fail "$1"
+}
+
+if ! have_device; then
+    addr=$(find_svc _adb-tls-connect._tcp)
+    [ -z "$addr" ] && need_pairing "Nie widzę telefonu. Włącz Debugowanie bezprzewodowe (ta sama sieć WiFi)."
+    adb connect "$addr" >/dev/null 2>&1
+    have_device || need_pairing "Telefon niesparowany z tym komputerem (uruchom: phone qr)."
+fi
+
+# Tryb samego dźwięku: bez okna i bez sterowania, scrcpy w tle (drugie wywołanie je wyłącza).
+if [ -n "$AUDIO_ONLY" ]; then
+    setsid scrcpy -s "$(first_serial)" --no-video --no-window --no-control "$@" >/dev/null 2>&1 &
+    echo $! > "${XDG_RUNTIME_DIR:-/tmp}/phone-audio.pid"
+    notify-send -a phone "Telefon" "Dźwięk z telefonu gra na komputerze (ponownie: phone audio = wyłącz)"
+    exit 0
+fi
+
+# Z okna parowania: uruchom scrcpy w tle, żeby konsola się zamknęła.
+if [ -n "$PHONE_DETACH" ]; then
+    setsid scrcpy -s "$(first_serial)" --stay-awake --turn-screen-off --window-title Phone "$@" >/dev/null 2>&1 &
+    exit 0
+fi
+if [ -t 1 ]; then
+    exec scrcpy -s "$(first_serial)" --stay-awake --turn-screen-off --window-title Phone "$@"
+fi
+# Bez terminala: pokaż błąd scrcpy jako powiadomienie.
+out=$(scrcpy -s "$(first_serial)" --stay-awake --turn-screen-off --window-title Phone "$@" 2>&1) \
+    || notify-send -a phone "Telefon" "scrcpy: $(printf '%s' "$out" | grep -m1 ERROR)"

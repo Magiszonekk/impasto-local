@@ -7,3 +7,4 @@ android-tools                # phone: adb
 scrcpy                       # phone: screen mirroring
 avahi                        # phone: mDNS for adb wireless debugging
 libnotify                    # phone: notify-send
+qrencode                     # phone: QR pairing (phone qr)
