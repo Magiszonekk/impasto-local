@@ -1,4 +1,6 @@
 # Extra packages from the Arch repos (magiszonek), on top of the impasto author's list.
+linux-lts                    # backup kernel: if the monthly update brings a broken kernel,
+                              # boot the LTS entry from the Limine menu
 filezilla
 zed                          # default text editor
 fuse2                        # discordrive (AppImage)

@@ -70,7 +70,8 @@ case ${hv:-0} in 0.5[6-9]*|0.[6-9]*|[1-9]*) ;; *) warn "impasto needs hyprland >
 step "Base packages"
 sudo pacman -S --needed --noconfirm git base-devel btrfs-progs snapper snap-pac \
     efibootmgr zram-generator inotify-tools \
-    speedtest-cli tmux openssh nodejs npm ttf-dejavu
+    speedtest-cli tmux openssh nodejs npm ttf-dejavu \
+    linux-lts
 if [[ $NVIDIA == yes ]]; then
     step "Sterownik NVIDIA (open kernel modules)"
     sudo pacman -S --needed --noconfirm nvidia-open nvidia-utils lib32-nvidia-utils libva-nvidia-driver

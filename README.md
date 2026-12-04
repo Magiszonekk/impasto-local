@@ -40,11 +40,11 @@ NetworkManager and a regular user with sudo. `bootstrap.sh` checks this at start
 
    It sets up: multilib, a Polish keyboard (TTY and SDDM), a **pinned mirrorlist** (Arch Linux Archive, "yesterday" by default),
    snapper + snap-pac + limine-snapper-sync, `btrfs-overlayfs`, `/etc/default/limine`, zram, the user scripts
-   and timers, the NVIDIA driver only if it detects an NVIDIA card, `hyprland` and `kitty`, and a baseline snapshot.
-   It is idempotent, so it can be run again.
+   and timers, the NVIDIA driver only if it detects an NVIDIA card, `hyprland` and `kitty`, `linux-lts` as a backup kernel,
+   and a baseline snapshot. It is idempotent, so it can be run again.
 
    Variables (optional):
-   - `PIN_DATE=YYYY/MM/DD` - a different date to pin the repositories to. **Hyprland must be ≥ 0.56** in that snapshot.
+   - `PIN_DATE=YYYY/MM/DD` - a different date to pin the repositories to. **Hyprland must be >= 0.56** in that snapshot.
    - `KEYMAP=pl` - the keyboard layout of the console and the login screen.
    - `WIN_UUID=… UBUNTU_UUID=…` - partitions of other systems to mount at `/mnt/win` and `/mnt/ubuntu`
      (empty = skipped). Find the UUIDs with `lsblk -o NAME,UUID,MODEL`. The Windows/Ubuntu entries in Limine are made by
@@ -167,14 +167,60 @@ If `apply.sh` says `DOES NOT APPLY <file>.patch`, the author changed that part o
 System package updates go separately through `sys-update` (a pinned mirrorlist, a monthly cycle). After pacman/yay
 it calls `~/impasto-local/update.sh --after-system-update`, so the overlay is never skipped.
 
-## New changes
+---
 
-Do not edit files in `~/impasto`. Add keybinds, window rules and env to `hypr-custom/` (loaded after the author's
-module, so moving someone else's keybind to a different key needs `hl.unbind(...)` before your own `hl.bind`).
-Make Quickshell changes as a new patch in `patches/quickshell/`. Detect hardware differences at run time
-(`/sys`, `/proc/driver/nvidia`) instead of using separate branches.
+## Backup kernel: linux-lts
+
+`linux-lts` jest zainstalowane obok zwykłego `linux` i ma własny wpis w menu Limine. Jeśli miesięczny update
+przyniesie jądro, na którym Vega nie wstaje (lub które psuje coś innego na poziomie modułów), wybierz w Limine
+wpis z `linux-lts` — to jądro jest osobnym pakietem, więc zwykłe `linux` można ominąć i wystartować z LTS.
+
+Ważne: `/boot` (ESP, vfat) **nie jest objęty snapshotami btrfs**. Rollback snapperem przywraca userspace,
+nie cofnie kernela w `/boot`. Jeśli nowe jądro zawiedzie, `linux-lts` w menu to Twoja deska ratunku — nie czekaj
+na snapper, tylko wybierz LTS i dopiero potem rollback snapperem, jeśli to konieczne.
+
+---
+
+## Miesięczny update (zamiast rolling release)
+
+Repozytoria są przypięte do daty w Arch Linux Archive (`/etc/pacman.d/mirrorlist`). Raz w miesiącu, po
+potwierdzeniu, uruchamia się:
+
+```sh
+sys-update
+```
+
+Co robi skrypt:
+1. Pyta o datę (domyślnie 1. dzień bieżącego miesiąca; jeśli ten snapshot w archiwum jeszcze nie istnieje,
+   podaj starszą, np. `sys-update 2026/11/30`).
+2. Podmienia datę w `mirrorlist` i pobiera `archlinux-keyring` (przy skoku o miesiąc klucze bywają nieaktualne).
+3. `pacman -Su` — snap-pac robi automatycznie snapshoty pre/post przed każdą transakcją.
+4. `yay -Sua` — AUR (nieprzypięty, buduje się z aktualnych PKGBUILD; aktualizować tylko razem z miesięcznym update'm).
+5. Jeśli zmieniła się wersja `hyprland` — `update.sh --after-system-update` przebudowuje wtyczki impasto.
+6. Jeśli zmieniła się wersja `linux` — skrypt zaproponuje reboot.
+7. Wypisuje podsumowanie: nową datę pinu i numer snapshotu snappera do ewentualnego rollbacku.
+
+AUR nie jest przypięty — paczki z AUR mogą chcieć nowszych zależności niż zamrożone repo. Trzymaj AUR na minimum.
+Skrypt odmawia daty wcześniejszej niż obecny pin (`pacman -Su` nie robi downgrade'ów).
+
+---
+
+## Snapshoty i rollback
+
+- `snapper -c root create -d "<opis>"` — ręczny snapshot przed jakąkolwiek większą zmianą systemu.
+- `snap-pac` robi snapshoty pre/post przy każdej transakcji pacmana (w tym podczas `sys-update`).
+- W menu Limine: „Arch Linux” → „Snapshots” — każdy snapshot jest osobnym wpisem bootowania z nakładką overlayfs;
+  wybierając go, startujesz w stanie systemu sprzed zmiany, bez modyfikowania nic na dysku.
+- Jeśli po update coś się wywali: reboot, wybierz snapshot sprzed update z menu Limine, sprawdź czy działa,
+  dopiero wtedy `snapper rollback` (przywrócenie na stałe) albo zostaw snapshot i używaj bieżącego systemu.
+- Liczba snapshotów ograniczona: `NUMBER_LIMIT=10`, `NUMBER_LIMIT_IMPORTANT=5`, timeline wyłączony.
+- Snapshot #11 „czysta instalacja” jest ważny (cleanup=nie znika sam) — to punkt powrotu do stanu po instalacji.
+
+---
 
 ## What is not tested
 
 The scripts were checked for syntax (`bash -n`), and `apply.sh` also in two runs on a copy of the author's clean files.
 The **new machine** path (`bootstrap.sh` + `finish.sh`) and the **migration** have not been run on a clean system.
+
+---
