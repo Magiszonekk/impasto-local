@@ -2,7 +2,7 @@
 linux-lts                    # backup kernel: if the monthly update brings a broken kernel,
                               # boot the LTS entry from the Limine menu
 filezilla
-zed                          # default text editor
+neovim                      # default text editor
 fuse2                        # discordrive (AppImage)
 fuse3                        # discordrive: virtual drive (fusermount3)
 android-tools                # phone: adb
