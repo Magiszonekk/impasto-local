@@ -188,6 +188,10 @@ sudo systemctl enable --now libvirtd.socket
 sudo usermod -aG libvirt "$USER"
 sudo virsh net-autostart default || true
 sudo virsh net-start default 2>/dev/null || true
+# btrfs: no CoW for VM disk images (only affects files created later, so only set it on an empty dir)
+if [[ -z $(sudo ls -A /var/lib/libvirt/images 2>/dev/null) ]]; then
+    sudo chattr +C /var/lib/libvirt/images || warn "chattr +C failed on /var/lib/libvirt/images"
+fi
 
 step "zram"
 if [[ ! -e /etc/systemd/zram-generator.conf ]]; then
