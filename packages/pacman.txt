@@ -10,3 +10,10 @@ scrcpy                       # phone: screen mirroring
 avahi                        # phone: mDNS for adb wireless debugging
 libnotify                    # phone: notify-send
 qrencode                     # phone: QR pairing (phone qr)
+qemu-desktop                 # VMs: QEMU/KVM
+libvirt                      # VMs: management daemon
+virt-manager                 # VMs: GUI
+virt-viewer                  # VMs: VM screen window
+dnsmasq                      # VMs: DHCP/DNS for the libvirt NAT network
+edk2-ovmf                    # VMs: UEFI firmware (Windows 11)
+swtpm                        # VMs: emulated TPM (Windows 11)

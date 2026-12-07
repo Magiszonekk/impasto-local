@@ -182,6 +182,13 @@ step "Phone over adb (Wireless debugging, mDNS via avahi)"
 sudo pacman -S --needed --noconfirm avahi
 sudo systemctl enable --now avahi-daemon
 
+step "Virtual machines (libvirt, virt-manager)"
+sudo pacman -S --needed --noconfirm qemu-desktop libvirt virt-manager virt-viewer dnsmasq edk2-ovmf swtpm
+sudo systemctl enable --now libvirtd.socket
+sudo usermod -aG libvirt "$USER"
+sudo virsh net-autostart default || true
+sudo virsh net-start default 2>/dev/null || true
+
 step "zram"
 if [[ ! -e /etc/systemd/zram-generator.conf ]]; then
     printf '[zram0]\nzram-size = 4096\ncompression-algorithm = zstd\n' \
