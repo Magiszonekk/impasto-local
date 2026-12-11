@@ -78,6 +78,10 @@ if [[ -f $YZ ]] && ! grep -q 'impasto-local: begin' "$YZ"; then
     printf '\n' >> "$YZ"; cat "$HERE/config/yazi-local.toml" >> "$YZ"; echo "ok  yazi show_hidden"
 else echo "already  yazi (or no yazi.toml)"; fi
 
+step "qutebrowser: config.py (adblock)"
+QB=${QUTE_CONFIG:-$HOME/.config/qutebrowser/config.py}
+mkdir -p "$(dirname "$QB")"; install -m 644 "$HERE/config/qutebrowser-config.py" "$QB"; echo "ok  qutebrowser config.py"
+
 if [[ $MODE != --no-packages ]]; then
     step "Packages"
     mapfile -t pac < <(sed 's/#.*//' "$HERE/packages/pacman.txt" | awk 'NF{print $1}')

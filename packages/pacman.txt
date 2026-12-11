@@ -17,3 +17,4 @@ virt-viewer                  # VMs: VM screen window
 dnsmasq                      # VMs: DHCP/DNS for the libvirt NAT network
 edk2-ovmf                    # VMs: UEFI firmware (Windows 11)
 swtpm                        # VMs: emulated TPM (Windows 11)
+python-adblock               # qutebrowser: filtry w stylu uBlock/Brave
