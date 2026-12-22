@@ -193,6 +193,37 @@ if [[ -z $(sudo ls -A /var/lib/libvirt/images 2>/dev/null) ]]; then
     sudo chattr +C /var/lib/libvirt/images || warn "chattr +C failed on /var/lib/libvirt/images"
 fi
 
+step "Samba share for the Windows VM"
+sudo pacman -S --needed --noconfirm samba
+mkdir -p "$HOME/vm-share"
+if [[ ! -e /etc/samba/smb.conf ]]; then
+    sudo tee /etc/samba/smb.conf >/dev/null <<EOF
+[global]
+   workgroup = WORKGROUP
+   server role = standalone server
+   interfaces = 127.0.0.1 virbr0
+   bind interfaces only = yes
+   map to guest = Bad User
+   server signing = mandatory
+   smb ports = 445
+   logging = file
+   log file = /var/log/samba/log.%m
+   max log size = 1000
+
+[share]
+   comment = Pliki wymieniane z Windows VM
+   path = $HOME/vm-share
+   browseable = yes
+   read only = no
+   guest ok = yes
+   force user = $USER
+   create mask = 0664
+   directory mask = 0775
+EOF
+fi
+sudo systemctl enable --now smb.service
+warn "Samba: ustaw hasło do udziału (sudo smbpasswd -a $USER); w Windows: net use z: \\\\192.168.122.1\\share /user:$USER <haslo> /persistent:yes"
+
 step "zram"
 if [[ ! -e /etc/systemd/zram-generator.conf ]]; then
     printf '[zram0]\nzram-size = 4096\ncompression-algorithm = zstd\n' \
