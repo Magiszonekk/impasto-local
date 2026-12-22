@@ -18,3 +18,6 @@ dnsmasq                      # VMs: DHCP/DNS for the libvirt NAT network
 edk2-ovmf                    # VMs: UEFI firmware (Windows 11)
 swtpm                        # VMs: emulated TPM (Windows 11)
 python-adblock               # qutebrowser: filtry w stylu uBlock/Brave
+aria2                        # pobieranie dużych plików (ISO), równoległe połączenia
+wimlib                       # podgląd obrazów Windows (wiminfo) — Windows VM
+virt-firmware                # wpisanie kluczy Microsoft do NVRAM OVMF (Secure Boot, Windows VM)
